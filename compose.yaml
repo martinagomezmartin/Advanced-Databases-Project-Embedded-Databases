@@ -1,0 +1,17 @@
+
+services:
+  benchmarks:
+    build: .
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - benchmark_data:/benchmark-data
+    environment:
+      DUCKDB_PATH: /benchmark-data/duckdb/tpcc.duckdb
+      SQLITE_PATH: /benchmark-data/sqlite/tpcc.db
+      BENCHMARK_DATA_DIR: /benchmark-data/csv
+
+    command: ["python", "scripts/check_environment.py"]
+
+volumes:
+  benchmark_data:
