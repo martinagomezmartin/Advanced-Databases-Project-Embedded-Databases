@@ -1,0 +1,163 @@
+"""Plot measured outcomes. No pooled percentiles or silently discarded failures."""
+import argparse
+import csv
+import datetime as dt
+import math
+from pathlib import Path
+import statistics
+import uuid
+
+def read(path):
+    with path.open(encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+def number(row, field):
+    value=row.get(field)
+    if value in (None, ""): return None
+    result=float(value)
+    return result if math.isfinite(result) else None
+
+def summarize(values):
+    return (statistics.mean(values), statistics.stdev(values) if len(values)>1 else None,len(values))
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--input",type=Path,default=Path("/benchmark-data/results"))
+    p.add_argument("--output",type=Path,default=Path("/benchmark-data/plots"))
+    args=p.parse_args(argv)
+    if not (args.input/"experiments.csv").is_file():
+        p.error("No experiments.csv; run a benchmark or --consolidate first.")
+    experiments=read(args.input/"experiments.csv")
+    if not experiments:
+        p.error("No consolidated experiments. Run a benchmark or --consolidate first.")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    output=args.output/(dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-")+uuid.uuid4().hex[:8])
+    output.mkdir(parents=True,exist_ok=False)
+    inclusion=[]
+    for row in experiments:
+        included=row["status"] in ("PASS","PARTIAL") and number(row,"measured_seconds") is not None
+        inclusion.append(dict(experiment_id=row["experiment_id"],status=row["status"],included=included,
+                              reason="Completed measurement; PARTIAL errors/coverage retained" if included else row.get("error") or "No valid completed measurement"))
+    with (output/"inclusions.csv").open("w",newline="",encoding="utf-8") as f:
+        w=csv.DictWriter(f,fieldnames=list(inclusion[0]));w.writeheader();w.writerows(inclusion)
+    allowed={x["experiment_id"] for x in inclusion if x["included"]}
+    valid=[r for r in experiments if r["experiment_id"] in allowed]
+    statistics_rows=[]
+    def label(row):
+        return f"{row['workload']} s{row['scale']} T{row['oltp_clients']}/A{row['olap_clients']} {row['configuration_key'][:5]} env{row['environment_key'][:4]}"
+    def bars(rows,field,title,unit,name,transform=None):
+        groups={}
+        for row in rows:
+            v=transform(row) if transform else number(row,field)
+            if v is not None:
+                groups.setdefault((label(row),row["engine"]),[]).append(v)
+        fig,ax=plt.subplots(figsize=(max(8,min(24,len(groups)*.8)),5))
+        labels=sorted({key[0] for key in groups})
+        for n,engine in enumerate(("sqlite","duckdb")):
+            xs=[];ys=[];sd=[];ns=[]
+            for i,category in enumerate(labels):
+                values=groups.get((category,engine),[])
+                if not values: continue
+                mean,spread,count=summarize(values)
+                xs.append(i+(n-.5)*.36);ys.append(mean);sd.append(spread if spread is not None else 0);ns.append(count)
+                statistics_rows.append(dict(plot=name,group=category,engine=engine,metric=field,mean=mean,sd=spread,valid_repetitions=count,unit=unit))
+            ax.bar(xs,ys,width=.36,label=engine)
+            errors=[(x,y,s) for x,y,s,nrep in zip(xs,ys,sd,ns) if nrep>1]
+            if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
+            for x,y,nrep in zip(xs,ys,ns):ax.annotate(f"n={nrep}",(x,y),xytext=(0,5),textcoords="offset points",ha="center",fontsize=8)
+        ax.set_xticks(range(len(labels)),labels,rotation=35,ha="right")
+        ax.set_title(title);ax.set_ylabel(unit)
+        ax.set_ylim(bottom=0)
+        if groups:ax.legend()
+        else:ax.text(.5,.5,"No observed successful/available measurements",transform=ax.transAxes,ha="center")
+        fig.tight_layout()
+        for ext in ("png","svg"):fig.savefig(output/(name+"."+ext),dpi=160)
+        plt.close(fig)
+    transactional=[r for r in valid if r["workload"] in ("oltp","mixed")]
+    analytical=[r for r in valid if r["workload"] in ("olap","mixed")]
+    bars(transactional,"oltp_goodput_operations_s","Transactional goodput (successful measured operations)","operations/s","oltp-goodput")
+    bars(transactional,"oltp_mean_success_latency_ms","Transactional latency: mean of per-repetition successful means","ms","oltp-latency")
+    bars(analytical,"olap_goodput_operations_s","Analytical completions under each workload","queries/s","olap-goodput")
+    bars([r for r in valid if r["workload"]=="mixed"],"oltp_goodput_operations_s","Mixed workload: OLTP successful completions","operations/s","mixed-oltp")
+    bars([r for r in valid if r["workload"]=="mixed"],"olap_goodput_operations_s","Mixed workload: analytical successful completions","queries/s","mixed-olap")
+    def failure(row):
+        n=sum(number(row,k+"_measured_operations") or 0 for k in ("oltp","olap"))
+        return sum(number(row,k+"_terminal_errors") or 0 for k in ("oltp","olap"))/n if n else None
+    bars(valid,"measured_terminal_error_fraction","Terminal error fraction (expected aborts separate)","fraction of measured operations","terminal-errors",failure)
+    bars(valid,"full_run_retryable_failed_attempts","Recognized retryable failed attempts (full run, including warmup)","failed attempts/run","retryable-conflicts")
+    bars(valid,"sqlite_busy_log_occurrences","SQLite BUSY occurrences in full-run warning logs (not measured-only)","log occurrences/run","sqlite-busy")
+    bars(valid,"cpu_percent_one_core_mean","Sampled Java CPU, whole process (100% = one logical core)","% of one core","cpu")
+    bars(valid,"sampled_rss_mean_bytes","Sampled Java resident memory, whole process","bytes","memory-mean")
+    bars(valid,"sampled_rss_peak_bytes","Sampled Java peak resident memory, whole process","bytes","memory-peak")
+    bars(valid,"database_bytes","Database size after normal process exit","bytes","database-size")
+    query_rows=[r for r in read(args.input/"queries.csv") if r["experiment_id"] in allowed and r["workload"] in ("olap","mixed")]
+    # One plot per exact condition; engines share the condition key, sizes don't.
+    conditions=sorted({(r["configuration_key"],r["environment_key"]) for r in query_rows})
+    for condition,env in conditions:
+        rows=[r for r in query_rows if (r["configuration_key"],r["environment_key"])==(condition,env)]
+        fig,ax=plt.subplots(figsize=(13,5))
+        for offset,engine in enumerate(("sqlite","duckdb")):
+            xs=[];means=[];spreads=[]
+            for q in range(1,23):
+                values=[number(r,"mean_success_latency_ms") for r in rows if r["engine"]==engine and r["name"]==f"Q{q}"]
+                values=[v for v in values if v is not None]
+                if not values:continue
+                mean,sd,n=summarize(values);xs.append(q+(offset-.5)*.35);means.append(mean);spreads.append(sd)
+                statistics_rows.append(dict(plot="query-"+condition,group=f"Q{q}",engine=engine,metric="mean_success_latency_ms",mean=mean,sd=sd,valid_repetitions=n,unit="ms"))
+            ax.bar(xs,means,width=.35,label=engine)
+            errors=[(x,y,s) for x,y,s in zip(xs,means,spreads) if s is not None]
+            if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=2)
+        ax.set_xticks(range(1,23),[f"Q{q}" for q in range(1,23)],rotation=45)
+        ax.set_ylabel("ms; mean of per-repetition successful query means ± SD")
+        ax.set_ylim(bottom=0)
+        ax.set_title("Per-query time: "+label(rows[0]));ax.legend();fig.tight_layout()
+        ax.text(.01,.98,"Missing bars: no successful measured samples",transform=ax.transAxes,va="top",fontsize=9)
+        for ext in ("png","svg"):fig.savefig(output/("queries-"+condition+"-"+env[:4]+"."+ext),dpi=160)
+        plt.close(fig)
+    # Equal settings across scale only: don't pool different weights/clients/resources.
+    for comparison,env in sorted({(r["comparison_key"],r["environment_key"]) for r in analytical}):
+        rows=[r for r in analytical if (r["comparison_key"],r["environment_key"])==(comparison,env)]
+        fig,ax=plt.subplots(figsize=(7,5))
+        any_values=False
+        for engine in ("sqlite","duckdb"):
+            xs=[];ys=[];sd=[]
+            for size in sorted({int(r["scale"]) for r in rows}):
+                values=[number(r,"olap_mean_success_latency_ms") for r in rows if r["engine"]==engine and int(r["scale"])==size]
+                values=[v for v in values if v is not None]
+                if not values:continue
+                mean,spread,n=summarize(values);xs.append(size);ys.append(mean);sd.append(spread);any_values=True
+                statistics_rows.append(dict(plot="olap-scale-"+comparison,group=str(size),engine=engine,metric="olap_mean_success_latency_ms",mean=mean,sd=spread,valid_repetitions=n,unit="ms"))
+            if xs:
+                ax.plot(xs,ys,marker="o",label=engine)
+                errors=[(x,y,s) for x,y,s in zip(xs,ys,sd) if s is not None]
+                if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
+        ax.set_xlabel("warehouses");ax.set_ylabel("ms, successful query mean per repetition ± SD")
+        ax.set_ylim(bottom=0)
+        ax.set_title("Analytical time across sizes (sampled query mix)")
+        if any_values:ax.legend()
+        else:ax.text(.5,.5,"No successful analytical measurements",transform=ax.transAxes,ha="center")
+        fig.tight_layout()
+        for ext in ("png","svg"):fig.savefig(output/("olap-scale-"+comparison+"-"+env[:4]+"."+ext),dpi=160)
+        plt.close(fig)
+    with (output/"statistics.csv").open("w",newline="",encoding="utf-8") as f:
+        fields=["plot","group","engine","metric","mean","sd","valid_repetitions","unit"]
+        w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(statistics_rows)
+    (output/"README.txt").write_text(
+        f"Input experiments: {len(experiments)}; completed measurements included: {len(valid)}.\n"
+        "PASS and PARTIAL measurements retained; FAIL/RUNNING excluded with explicit reasons in inclusions.csv.\n"
+        "Each plotted value is a mean of available repetition-level metrics, error bars are sample SD, n is in statistics.csv.\n"
+        "With one repetition, SD is missing in statistics.csv and no error bar is drawn; it is not evidence of zero variability.\n"
+        "No percentiles are pooled or calculated from aggregated percentiles. Missing latencies/resources are omitted, not zero.\n"
+        "Q1-Q22 are randomly sampled by BenchBase, not guaranteed to execute in a short run. Missing query bars mean unobserved, not fast.\n"
+        "Disabled workloads are omitted from their throughput/query plots; active workloads with zero observed completions retain their measured zero goodput.\n"
+        "CPU/RSS cover the whole Java process, including warmup/drain, not just measured phases. Retry conflicts are full-run counts.\n"
+        "SQLite BUSY is not a framework retry in the pinned driver; the separate log plot prevents interpreting retry-count zero as no contention.\n"
+        "Different setting/environment keys are separate categories. Cross-size aggregate query means depend on observed query mix; use matched per-query plots for comparisons.\n",
+        encoding="utf-8")
+    print(f"Plots and variability table: {output}")
+    return 0
+
+if __name__=="__main__":
+    raise SystemExit(main())

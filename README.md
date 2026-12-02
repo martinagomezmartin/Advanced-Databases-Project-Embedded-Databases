@@ -1,5 +1,33 @@
 # Advanced-Databases-Project-Embedded-Databases
 
+## CH-benCHmark quick start (SQLite and DuckDB)
+
+The automated BenchBase environment is in `benchbase/`, separate from the older
+Python environment below. Requires Docker with Compose v2; host Java/Maven are unnecessary.
+
+BenchBase is included as regular source files; no submodule initialization or
+separate BenchBase clone is needed. See [upstream provenance](benchbase/UPSTREAM.md)
+for the original commit, license and modifications. Until the integration branch
+is merged into `main`, clone it explicitly:
+
+```sh
+git clone --branch integrate-benchbase-duckdb https://github.com/martinagomezmartin/Advanced-Databases-Project-Embedded-Databases.git
+cd Advanced-Databases-Project-Embedded-Databases
+```
+
+```sh
+cd benchbase
+export SOURCE_REVISION="$(git rev-parse HEAD)"
+docker compose build benchmark analysis
+docker compose run --rm benchmark --check
+docker compose run --rm benchmark --suite quick
+docker compose run --rm analysis
+```
+
+See [BENCHMARK_GUIDE.md](benchbase/BENCHMARK_GUIDE.md) for individual experiments,
+standard suites, settings, persistent results, CSVs and report plots. Definitive
+measurements belong on the destination machine, preferably native Linux Docker.
+
 ## Reproducible benchmark environment
 
 Docker Compose is the recommended setup: it pins the DuckDB and SQLite Python

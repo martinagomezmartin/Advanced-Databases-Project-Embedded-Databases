@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<dialects>
+    <dialect type="duckdb">
+        <!-- DuckDB uses snapshot isolation and optimistic write conflict detection instead of row locks. -->
+        <procedure name="NewOrder">
+            <statement name="stmtGetDistSQL">
+                SELECT D_NEXT_O_ID, D_TAX
+                FROM DISTRICT
+                WHERE D_W_ID = ? AND D_ID = ?
+            </statement>
+            <statement name="stmtGetStockSQL">
+                SELECT
+                S_QUANTITY, S_DATA, S_DIST_01, S_DIST_02, S_DIST_03, S_DIST_04, S_DIST_05,
+                S_DIST_06, S_DIST_07, S_DIST_08, S_DIST_09, S_DIST_10
+                FROM STOCK
+                WHERE
+                S_I_ID = ?
+                AND S_W_ID = ?
+            </statement>
+        </procedure>
+        <!-- Float-derived BigDecimal bindings can have scale 13+. Fix the operand
+             scale to the schema's cents before arithmetic, preventing DuckDB's
+             inferred decimal type from narrowing the existing balance. -->
+        <procedure name="Payment">
+            <statement name="payUpdateWhseSQL">
+                UPDATE WAREHOUSE SET W_YTD = W_YTD + CAST(? AS DECIMAL(12,2))
+                WHERE W_ID = ?
+            </statement>
+            <statement name="payUpdateDistSQL">
+                UPDATE DISTRICT SET D_YTD = D_YTD + CAST(? AS DECIMAL(12,2))
+                WHERE D_W_ID = ? AND D_ID = ?
+            </statement>
+        </procedure>
+        <procedure name="Delivery">
+            <statement name="delivUpdateCustBalDelivCntSQL">
+                UPDATE CUSTOMER SET C_BALANCE = C_BALANCE + CAST(? AS DECIMAL(12,2)),
+                    C_DELIVERY_CNT = C_DELIVERY_CNT + 1
+                WHERE C_W_ID = ? AND C_D_ID = ? AND C_ID = ?
+            </statement>
+        </procedure>
+    </dialect>
+</dialects>

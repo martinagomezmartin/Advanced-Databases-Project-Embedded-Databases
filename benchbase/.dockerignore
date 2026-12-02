@@ -1,0 +1,15 @@
+.git
+target
+validation-artifacts
+results
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.sqlite
+**/*.duckdb
+**/*.wal
+**/*-wal
+**/*.log
+.env
+.idea
+.vscode

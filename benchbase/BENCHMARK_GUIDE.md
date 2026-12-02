@@ -1,0 +1,400 @@
+# SQLite and DuckDB: portable CH-benCHmark experiments
+
+Run the commands below **from `benchbase/`**, which has its own Dockerfile and
+`docker-compose.yml`. The parent project's Python/C-generator Docker environment
+is retained separately; it is not the BenchBase benchmark environment.
+
+This is a university comparison of embedded architectures, not TPC-C certification
+or a claim of production-grade DuckDB support. The earlier detailed correctness
+audit is [VALIDATION_REPORT.md](VALIDATION_REPORT.md); the smaller follow-up and
+what was actually tested are in [PORTABILITY_VERIFICATION.md](PORTABILITY_VERIFICATION.md).
+
+## 1. New-machine prerequisites and build
+
+BenchBase is included in the group repository as a regular source directory.
+No submodules, subtree tooling, fork, or second clone is required. The original
+repository, commit, retained license and modifications are recorded in
+[UPSTREAM.md](UPSTREAM.md). The former nested Git metadata/history and working
+files were backed up and verified before conversion. Large local validation
+artifacts are deliberately ignored and are not needed to build or run.
+
+Install Git and Docker Engine with Compose v2 (or Docker Desktop in Linux-container
+mode). Java, Maven, SQLite, DuckDB and Python need no host installation. Prefer
+native Linux Docker for final measurements. Reserve at least 10 GB of free Docker
+storage for the image, initial snapshots, retained databases and outputs; larger
+scales/repetition counts need substantially more. Do not run competing benchmark
+containers or unrelated heavy tasks on the measurement host.
+
+Clone the existing group repository. Until this integration is merged into `main`,
+use its integration branch explicitly (these commands work after that branch has
+been published):
+
+```sh
+git clone --branch integrate-benchbase-duckdb https://github.com/martinagomezmartin/Advanced-Databases-Project-Embedded-Databases.git
+cd Advanced-Databases-Project-Embedded-Databases/benchbase
+export SOURCE_REVISION="$(git rev-parse HEAD)"
+docker compose build benchmark analysis
+docker compose run --rm benchmark --check
+```
+
+After it is merged, a normal clone of `main` includes the same directory; omit
+`--branch integrate-benchbase-duckdb`. On PowerShell, use
+`$env:SOURCE_REVISION = git rev-parse HEAD` instead of `export`. The build records
+the group repository revision plus a source SHA-256 manifest covering
+the actual integration files, even for a dirty checkout. With no build argument,
+the revision explicitly says `unrecorded`; the source/binary hashes still identify
+the image. Archive the resulting image ID/digest with the study. Rebuild whenever
+source/configuration defaults change; source is copied into the image, not mounted.
+
+Pinned components: Temurin Java **23.0.2+7** (official multi-platform image digest
+in Dockerfile), Maven wrapper **3.8.4**, SQLite JDBC **3.47.1.0**, DuckDB JDBC
+**1.5.6.0**. One Maven invocation with both profiles produces one shared JAR.
+The runner uses Python's standard library; analysis uses Python **3.12.12** and
+fully versioned requirements in `benchmark/analysis-requirements.txt`. Ubuntu
+runtime Python is supplied by the base distribution; its actual version is recorded.
+
+Both database engines execute inside the Java benchmark process. There are no
+database server containers, network database connections, or engine-specific
+storage mounts. The build downloads dependencies; benchmark execution needs no
+database service or internet access.
+
+## 2. Run an individual experiment
+
+```sh
+docker compose run --rm benchmark \
+  --engine duckdb --workload olap --scale 1 \
+  --duration 120 --warmup 30 --repetitions 3
+```
+
+Use `--engine sqlite` for SQLite, and `--workload oltp`, `olap`, or `mixed`.
+All three modes use the same schema and snapshot protocol. Mixed has two active
+clients by default: one OLTP and one OLAP. Pure modes disable the other workload.
+
+```sh
+docker compose run --rm benchmark --engine sqlite --workload mixed \
+  --oltp-clients 2 --olap-clients 1 --rate 20 --seed 42 \
+  --output /benchmark-data/results/my-study
+docker compose run --rm benchmark --help
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--engine` | `duckdb` | `sqlite` or `duckdb` |
+| `--workload` | `mixed` | `oltp`, `olap`, `mixed` |
+| `--scale` | `1` | Positive integer warehouses; item100k, customers30k/warehouse |
+| `--duration` | `60` | Measurement seconds, positive integer |
+| `--warmup` | `10` | Warmup seconds, nonnegative integer |
+| `--repetitions` | `1` | Each restores a pristine database copy |
+| `--oltp-clients` | `1` | Active TPC-C clients in OLTP/mixed |
+| `--olap-clients` | `1` | Must remain1: shared Q15 view is unsafe with multiple analytical clients |
+| `--rate` | `unlimited` | Positive integer operations/s **per active workload**, or `unlimited` |
+| `--seed` | `42` | Integer0..2147483647; same seed/snapshot per comparison |
+| `--retry-attempts` | `1` | Maximum attempts, not additional retries; see policy below |
+| `--tpcc-weights` | `45,43,4,4,4` | NewOrder, Payment, OrderStatus, Delivery, StockLevel; five nonnegative numbers summing100 |
+| `--query-weights` | `3,2,3,2`, then eighteen `5`s | Q1..Q22, 22 nonnegative numbers summing100 |
+| `--data-dir` | `/benchmark-data` | Snapshot/cache root; normally leave on the named volume |
+| `--output` | `DATA/results` | Results root; choose a persistent mounted path |
+| `--dry-run` | off | Validate and print plan/estimate without database work |
+| `--check` | off | Probe both JDBC drivers, versions, and LIKE behavior without loading |
+| `--consolidate` | off | Regenerate CSVs from retained experiment metadata/raw summaries |
+
+Weights select workload composition. There is no single mixed-workload OLTP/OLAP
+percentage: each active workload has its own clients/rate and weighted operations.
+Changing only a client's count also changes offered load; record it as a different
+configuration. Analytical queries are randomly sampled with those weights, not a
+guaranteed round-robin traversal. A short run may not observe every query.
+
+Each experiment prints PASS/PARTIAL/FAIL and its unique ID. Exit0 means every run
+passed; exit2 means invalid input, errors, or incomplete measured coverage;
+exit130 means interruption. PARTIAL retains valid measurements alongside terminal
+errors or zero successful coverage in an active workload. A Java process exiting0
+does not imply error-free transactions. Failed runs, logs and databases are retained.
+
+## 3. Quick and standard suites
+
+Check the plan on the destination machine first:
+
+```sh
+docker compose run --rm benchmark --suite quick --dry-run
+docker compose run --rm benchmark --suite quick
+docker compose run --rm benchmark --suite standard --dry-run
+docker compose run --rm benchmark --suite standard
+```
+
+`quick`: both engines ×3 modes ×scale1 ×one repetition, 30s measurement/5s warmup.
+This is an environment check; slow first queries may finish after its measured
+window and produce PARTIAL coverage. `standard`: both engines ×3 modes ×scales1,2
+×three repetitions, 60s/15s; 36 cases, 45 minutes configured phase time **plus**
+preparation, validation, copies, JVM startup and query drain. These are starting
+definitions, not a recommended universal statistical sample size.
+
+Definitions live in `benchmark/suites.json`. Edit its defaults/matrix and rebuild,
+or mount an external JSON definition read-only (no source changes/rebuild needed):
+
+```sh
+docker compose run --rm -v "${PWD}/benchmark/suites.json:/settings/suites.json:ro" \
+  benchmark --suite standard --suite-file /settings/suites.json
+docker compose run --rm benchmark --suite quick --duration 45 --warmup 10
+```
+
+All ordinary CLI options override suite defaults **and matrix fields**; duplicate
+configurations after override are deduplicated. A definition has `defaults`, a
+`matrix` of nonempty arrays, and `order_seed`. For example add
+`"oltp_clients": [1,2]` to its matrix; keep `olap_clients:1`. For multiple weight
+mixes, use an array of five/22-element arrays. Unknown parameters and invalid
+weights fail before loading. Execution order is a seeded shuffle of cases within
+each repetition, fully recorded in `plan-*.json`. Experiments execute sequentially.
+The estimate is configured phase time, not an upper bound or a load-speed estimate.
+
+## 4. CPU, memory, storage, and Docker effects
+
+Both engines inherit the same Compose settings and the same named volume:
+
+```sh
+BENCHMARK_CPUS=4 BENCHMARK_MEMORY=8g docker compose run --rm benchmark --suite quick
+```
+
+In PowerShell set `$env:BENCHMARK_CPUS="4"` and `$env:BENCHMARK_MEMORY="8g"` first.
+Defaults are2 CPUs and4GiB; memory+swap limit equals memory (no extra swap budget).
+Java uses the same fixed128MiB initial/512MiB maximum heap for both engines.
+Container limits cover the JVM, native engines and runner together. Native engine
+allocators/caches and DuckDB internal query threads remain architectural defaults,
+not artificially equalized; actual settings and cgroup limits are recorded. An
+engine can exceed available resources and fail; preserve the failure, then choose
+an adequately sized, documented resource budget for both engines.
+
+Database files, logs, results, preparation inputs and plots default to the
+`benchmark_data` named volume under `/benchmark-data`. They are not written into
+the Git checkout, OneDrive, Dropbox, or source-code bind mounts. Keep Docker's own
+data root on a local nonsynchronized disk too. Native Linux avoids Docker Desktop's
+additional VM, host filesystem sharing and memory-scheduling effects. Docker
+limits improve repeatability but do not standardize hardware or guarantee equal
+fsync/recovery behavior. Record host CPU/storage, virtualization and Docker version
+with the report; do not compare a native-Linux run against a Desktop-VM run as if
+the environments were equivalent. These choices follow Docker's documented
+[resource settings](https://docs.docker.com/reference/compose-file/services/) and
+[named volumes](https://docs.docker.com/reference/compose-file/volumes/).
+
+The suite uses fresh processes but does **not** flush Linux/host page caches.
+Snapshot copying and validation warm caches before every run. Describe this as
+a restored, cache-warmed protocol, not a cold-cache experiment. Random ordering
+reduces order bias without eliminating it. A repetition has normal warmup and
+measurement phases; long queries already in flight can extend total wall time.
+After measurement the runner allows up to600s for drain/startup; timeout kills
+the process and preserves a FAIL with logs, not a successful short measurement.
+
+## 5. Initial data, semantics, and retry policy
+
+For each source-binary/helper version, scale and seed, the runner creates one fresh
+SQLite dataset using the existing BenchBase loaders (separate create, TPC-C load,
+CH load), then prepares **both** engine snapshots from those same logical rows.
+The offline DuckDB copy uses the pinned driver's bulk appender; measured workloads
+still use the existing BenchBase procedures/JDBC path. No import timing is used
+as a DuckDB-versus-SQLite performance result.
+This avoids independently generated clocks and data drift:
+
+- Decimal inputs are rounded to each declared DuckDB schema scale, HALF_UP.
+  SQLite numeric affinity can still store binary-real representations; the logical
+  snapshot digest compares declared-scale values, not identical file bytes.
+  FLOAT columns retain their declared floating-point values; hashes compare typed
+  values rather than engine-specific display strings.
+- Initial customer/history timestamps are2011-01-01. Initial order time is that
+  date plus `(warehouse-1)` days, `(district-1)` hours and `order_id` seconds.
+  Non-NULL initial delivery times are the order timestamp plus one day; original
+  NULL patterns, amounts, keys and other generated fields are retained. The
+  historical analytic date windows remain unchanged. At unusually large scale,
+  verify the date distribution still fits those windows.
+- SQLite uses JDBC TEXT timestamps with matching millisecond literals and
+  `case_sensitive_like=true`, matching DuckDB/PostgreSQL case-sensitive LIKE for
+  this ASCII generator domain. A real predicate assertion checks the setting.
+- Q8 uses `NULLIF(sum(ol_amount),0)` in both dialects: undefined market share is
+  NULL rather than DuckDB NaN. Nonzero-denominator results are unchanged.
+- Delivery now keeps SUM and the customer increment as BigDecimal rather than
+  round-tripping through Java float. The earlier discrepancy was reproduced at
+  high amounts by a focused test, then eliminated in the actual procedure helper
+  path for both engines. No order-selection/commit logic was changed.
+
+Both physical snapshots are fully loaded, logical-digest matched, closed and
+checkpointed before being copied. Relevant nonempty WAL/journal files cause a
+refusal; a live database is never copied. Before each repetition the runner checks
+snapshot hashes, copies the closed file to a new result directory, verifies the
+copy's exact file hash, and checks table counts,12 references, order-line/header
+totals and next-order consistency. SQLite also runs quick_check/FK checks.
+After execution it repeats basic integrity checks without assuming unchanged
+transactional row counts. The original snapshot hash is rechecked. Snapshot
+preparation/load/import times are retained, but **are not an engine load-speed
+comparison**, since data generation is shared through SQLite.
+
+Snapshot identity includes source JAR/helper hashes, data protocol, scale and seed.
+Only completed matching snapshots are reused. Incomplete/corrupt snapshots are
+preserved and reported, never silently replaced. To start a separate cache use
+`--data-dir /benchmark-data/another-cache`. A volume-wide lock prevents overlapping
+runs; after a crash, inspect for a live container before removing a stale
+`.runner-lock`. Do not run parallel containers against other data roots on the
+same host during a controlled study.
+
+Default **retry policy is one attempt for both engines**, with no application
+re-execution/backoff. SQLite's existing3000ms busy timeout is retained and recorded;
+it is waiting inside an attempt. DuckDB's recognized optimistic row conflict and
+SQLite's BUSY terminate as failed operations. The framework calls DuckDB's first
+failed conflict a `RETRY` in its attempt histogram, but its final outcome is ERROR;
+with one attempt the actual number of re-executions is0. Optional
+`--retry-attempts 3` enables the existing asymmetric policy (DuckDB recognized row
+conflicts retry, SQLite BUSY does not); do not compare it as equal completion
+policy. Retry counters mean failed retryable attempts, including the final one,
+not actual subsequent re-executions. Exact measured SQL-attempt counts with
+retries enabled are unavailable and exported as missing, not guessed.
+Retryable-failure counts and terminal errors can refer to the same operation;
+do not sum them as disjoint outcomes. SQL attempts here mean transaction/query
+procedure attempts, not the number of SQL statements inside each operation.
+
+## 6. Results and interpretation
+
+```text
+/benchmark-data/
+  snapshots/<compatibility-key>/
+    sqlite.db, duckdb.db, snapshot.json, integrity.json, logs/
+  results/
+    plan-<unique-id>.json
+    <unique-id>-<engine>-<mode>-sN-rN/
+      metadata.json          # status, parameters, versions/settings, environment
+      configuration.xml
+      database.db            # this repetition only; never the baseline
+      integrity-before.json, integrity-after.json
+      summary.json
+      metrics.csv
+      raw/                   # all original BenchBase CSV/JSON outputs
+      logs/                  # stdout/stderr, exact argv, process exits/resources
+    experiments.csv
+    transactions.csv
+    queries.csv
+    resources.csv
+  plots/<unique-id>/          # PNG, SVG, statistics.csv, inclusions.csv
+```
+
+`experiments.csv` contains one row per attempted experiment, including FAIL/RUNNING.
+OLTP and OLAP have separate throughput/goodput/latency columns. `transactions.csv`
+and `queries.csv` contain one row per operation type, including unobserved Q1..Q22
+with observed count0 and empty latency fields. `resources.csv` has timestamped
+process samples. Regenerate derived CSVs without rerunning workloads with:
+
+```sh
+docker compose run --rm benchmark --consolidate
+```
+
+Goodput = measured successful operations / actual measured seconds. Operation
+throughput includes successful/error/user-aborted measured terminal operations.
+With one attempt this is also measured SQL-operation-attempt throughput; with
+multiple attempts it is not. Latency mean/median/p95/p99 use **successful raw
+samples only**, microseconds converted to milliseconds. P95 requires at least20
+successes and p99 at least100; missing values are empty CSV cells/JSON null.
+Expected NewOrder invalid-item user aborts are separate from terminal SQL errors.
+Full-run histograms include warmup/drain, so they must not be used as measured
+success/second. Raw CSV includes each measured final Transaction Status.
+
+Query latency is elapsed time of the real procedure including result consumption,
+and Q15's view lifecycle. Warmup query counts are not mixed into measured query
+latencies. No claim is made that every query executes once in a random short run.
+For a single-query study set exactly one query weight to100 and the others to0.
+
+Resource sampling uses Linux `/proc/<java-pid>/stat` every0.5s, recording cumulative
+CPU seconds and RSS bytes. CPU percent is relative to one core (two fully busy
+cores can report200%); mean RSS/peak RSS are observed samples, not a guaranteed
+instantaneous peak, allocator size or Java-only heap. The scope includes startup,
+warmup, measurement and drain. On unsupported platforms these values are missing,
+not0. Database and associated WAL/journal byte sizes are sampled and recorded
+after process exit. Do not infer power-loss durability from normal reopen checks.
+
+All experiment identifiers are unique; no repetition overwrites another.
+Consolidated CSVs are derived files deliberately regenerated from retained
+experiment metadata. Analysis invocations create unique output directories too.
+No automatic cleanup deletes previous experiment databases. Plan disk capacity
+accordingly. Never use `docker compose down -v` on evidence you want to retain:
+it explicitly deletes the named volume.
+
+## 7. Generate and export plots
+
+```sh
+docker compose run --rm analysis
+```
+
+For a custom result root:
+
+```sh
+docker compose run --rm analysis \
+  --input /benchmark-data/results/my-study --output /benchmark-data/plots/my-study
+```
+
+The script exports PNG/SVG goodput, successful latency, per-query time, analytical
+time across sizes, mixed OLTP/OLAP completions, terminal error fractions, full-run
+retryable conflicts, SQLite BUSY occurrences, CPU, sampled memory, and database
+size. Settings and environment keys keep incompatible configurations apart.
+Variability is sample SD across available repetition-level metrics, with valid
+repetition counts in `statistics.csv` (and n labels on comparison bars). It does
+not pool percentiles or compute a percentile of aggregated percentiles.
+With one repetition SD is missing and no error bar is drawn; it is not zero variability.
+
+PASS and PARTIAL runs with completed measurements are included; terminal errors
+are visible in their own plots. FAIL/RUNNING cases are excluded from performance
+averages with explicit reasons in `inclusions.csv`, never silently hidden or
+assigned0. Missing observations have no latency bar. Cross-size aggregate query
+means depend on the sampled query mix; use matched individual-query plots/weights
+for a strong per-query scaling conclusion. These are exploratory report plots,
+not confidence-interval significance tests.
+
+Copy results out **after** measurement (destination may be any report directory):
+
+```sh
+docker compose run --rm --entrypoint tar benchmark \
+  -C /benchmark-data -czf /benchmark-data/study-results.tgz results plots
+docker compose create benchmark
+docker compose cp benchmark:/benchmark-data/study-results.tgz ./study-results.tgz
+docker compose rm -f benchmark
+```
+
+This export includes run databases and can be large. Keep the volume until the
+archive is checked. For small CSV-only exports use `docker compose cp` on individual
+paths after `docker compose create benchmark`. Exporting must not run concurrently
+with a performance measurement.
+
+## 8. Troubleshooting and acceptable limits
+
+- **Wrong Compose service/config:** work from `benchbase/`; parent service
+  `benchmarks` is the older Python environment. Use `docker compose config` to
+  inspect resolved limits/volume mounts without executing experiments.
+- **Image build/download failure:** check internet access and free Docker disk;
+  the initial build needs Maven Central, apt and PyPI. Java23 is pinned and no
+  host JDK is used. Linux amd64 is the primary target; other native JDBC platforms
+  require their own functional check. Do not use emulation for final measurements.
+- **PARTIAL or SQL errors:** inspect `metadata.json`, terminal outcomes and logs.
+  SQLite BUSY in mixed/write concurrency and DuckDB OCC conflicts are expected
+  architecture observations, not successful transactions. Do not discard them.
+- **No measured OLAP requests:** a slow query may span the short quick window;
+  increase duration on the destination machine and check query coverage. It is
+  not a zero-millisecond query or missing raw data filled with0.
+- **Q15 concurrency:** keep one analytic client. More are rejected before load.
+- **Incomplete snapshot:** inspect its logs; choose a new data root to retry,
+  preserving the failed directory. Hash mismatch and nonempty sidecars stop safely.
+- **Lock left after kill:** inspect `docker compose ps -a` and other benchmark
+  processes before manually recovering the lock. Never remove an active lock.
+- **OOM/disk full:** failures retain logs; allocate an equal adequate budget for
+  both engines. Repeated run databases and per-query raw results use real space.
+- **Numeric differences after transactions:** initial declared-scale inputs match,
+  Delivery's float loss is fixed, but other upstream procedures still use float
+  parameters and SQLite affinity versus DuckDB fixed decimals can differ slightly.
+  Do not claim exact post-workload money identity or certification. Likewise,
+  snapshot timestamps are reproducible; live transaction timestamps and concurrent
+  schedules are not fixed replay traces.
+- **Original pattern domains:** the loader's mostly lowercase strings can make
+  uppercase patterns such as Q14's `PR%` return a zero promotional share under the
+  shared case-sensitive contract. That is a result value, not evidence that the
+  query did not execute; filters are retained rather than tuning the data for it.
+- **Architecture parity:** isolation, locking/OCC, physical indexes, cache
+  allocators, internal parallelism and durability implementations remain different.
+  Both receive the same external resources/storage protocol; those architectural
+  differences are the study's subject, not variables to conceal.
+
+Before final experiments on another machine, build/probe, run quick, inspect all
+statuses/coverage and generated plots, then select and record a fixed standard
+definition/resource budget. This repository does not automatically launch the
+standard suite during build or verification.
