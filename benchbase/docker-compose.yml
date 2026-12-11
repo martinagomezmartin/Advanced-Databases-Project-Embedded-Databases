@@ -1,0 +1,28 @@
+name: embedded-chbenchmark
+services:
+  benchmark:
+    build:
+      context: .
+      target: benchmark
+      args:
+        SOURCE_REVISION: ${SOURCE_REVISION:-unrecorded}
+    network_mode: none
+    cpus: ${BENCHMARK_CPUS:-2}
+    mem_limit: ${BENCHMARK_MEMORY:-4g}
+    memswap_limit: ${BENCHMARK_MEMORY:-4g}
+    environment:
+      BENCHMARK_CPUS: ${BENCHMARK_CPUS:-2}
+      BENCHMARK_MEMORY: ${BENCHMARK_MEMORY:-4g}
+    volumes:
+      - benchmark_data:/benchmark-data
+    init: true
+    stop_grace_period: 30s
+  analysis:
+    build:
+      context: .
+      target: analysis
+    volumes:
+      - benchmark_data:/benchmark-data
+    command: ["--input", "/benchmark-data/results", "--output", "/benchmark-data/plots"]
+volumes:
+  benchmark_data:

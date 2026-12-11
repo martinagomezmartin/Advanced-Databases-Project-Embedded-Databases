@@ -1,0 +1,12 @@
+{
+  "quick": {
+    "defaults": {"duration": 30, "warmup": 5, "repetitions": 1, "oltp_clients": 1, "olap_clients": 1},
+    "matrix": {"engine": ["sqlite", "duckdb"], "workload": ["oltp", "olap", "mixed"], "scale": [1]},
+    "order_seed": 42
+  },
+  "standard": {
+    "defaults": {"duration": 60, "warmup": 15, "repetitions": 3, "oltp_clients": 1, "olap_clients": 1},
+    "matrix": {"engine": ["sqlite", "duckdb"], "workload": ["oltp", "olap", "mixed"], "scale": [1, 2]},
+    "order_seed": 42
+  }
+}

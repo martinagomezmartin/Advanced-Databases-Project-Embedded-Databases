@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<dialects>
+    <dialect type="duckdb">
+        <!-- DuckDB uses snapshot isolation and optimistic write conflict detection instead of row locks. -->
+        <procedure name="NewOrder">
+            <statement name="stmtGetDistSQL">
+                SELECT D_NEXT_O_ID, D_TAX
+                FROM DISTRICT
+                WHERE D_W_ID = ? AND D_ID = ?
+            </statement>
+            <statement name="stmtGetStockSQL">
+                SELECT
+                S_QUANTITY, S_DATA, S_DIST_01, S_DIST_02, S_DIST_03, S_DIST_04, S_DIST_05,
+                S_DIST_06, S_DIST_07, S_DIST_08, S_DIST_09, S_DIST_10
+                FROM STOCK
+                WHERE
+                S_I_ID = ?
+                AND S_W_ID = ?
+            </statement>
+        </procedure>
+        <!-- Keep the addition's inferred precision at the schema's cent scale. -->
+        <procedure name="Payment">
+            <statement name="payUpdateWhseSQL">
+                UPDATE WAREHOUSE SET W_YTD = W_YTD + CAST(? AS DECIMAL(12,2))
+                WHERE W_ID = ?
+            </statement>
+            <statement name="payUpdateDistSQL">
+                UPDATE DISTRICT SET D_YTD = D_YTD + CAST(? AS DECIMAL(12,2))
+                WHERE D_W_ID = ? AND D_ID = ?
+            </statement>
+        </procedure>
+        <procedure name="OrderStatus">
+            <statement name="ordStatGetNewestOrdSQL">
+                SELECT O_ID, O_CARRIER_ID, CAST(O_ENTRY_D AS TIMESTAMP) AS O_ENTRY_D
+                FROM OORDER WHERE O_W_ID = ? AND O_D_ID = ? AND O_C_ID = ?
+                ORDER BY O_ID DESC LIMIT 1
+            </statement>
+            <statement name="ordStatGetOrderLinesSQL">
+                SELECT OL_I_ID, OL_SUPPLY_W_ID, OL_QUANTITY, OL_AMOUNT,
+                    CAST(OL_DELIVERY_D AS TIMESTAMP) AS OL_DELIVERY_D
+                FROM ORDER_LINE WHERE OL_O_ID = ? AND OL_D_ID = ? AND OL_W_ID = ?
+            </statement>
+        </procedure>
+        <procedure name="Delivery">
+            <statement name="delivUpdateCustBalDelivCntSQL">
+                UPDATE CUSTOMER SET C_BALANCE = C_BALANCE + CAST(? AS DECIMAL(12,2)),
+                    C_DELIVERY_CNT = C_DELIVERY_CNT + 1
+                WHERE C_W_ID = ? AND C_D_ID = ? AND C_ID = ?
+            </statement>
+        </procedure>
+    </dialect>
+</dialects>
