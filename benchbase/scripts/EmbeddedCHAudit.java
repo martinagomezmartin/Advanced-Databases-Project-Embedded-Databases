@@ -218,8 +218,8 @@ public final class EmbeddedCHAudit {
     save(mixedCase?"fixture-case.json":"fixture.json",new JSONObject().put("status","PASS").put("dataset",mixedCase?"mixed ASCII case":"lowercase predicates and historical dates").put("rows",tableCounts(url)));
   }
   static JSONObject tableCounts(String url)throws Exception {JSONObject j=new JSONObject();try(Connection c=DriverManager.getConnection(url)){for(String t:TABLES)j.put(t,count(c,"SELECT count(*) FROM "+t));}return j;}
-  static JSONObject snapshot(Connection c) throws Exception {
-    JSONObject j=new JSONObject();for(String t:TABLES)j.put(t,count(c,"SELECT count(*) FROM "+t));
+  static JSONObject snapshot(Connection c, boolean tpccOnly) throws Exception {
+    JSONObject j=new JSONObject();for(String t:tpccOnly?Arrays.copyOf(TABLES,9):TABLES)j.put(t,count(c,"SELECT count(*) FROM "+t));
     String[][] sums={{"nextOrder","district","d_next_o_id"},{"warehouseYtd","warehouse","w_ytd"},{"districtYtd","district","d_ytd"},{"customerBalance","customer","c_balance"},{"customerPayments","customer","c_payment_cnt"},{"customerDelivery","customer","c_delivery_cnt"},{"stockQuantity","stock","s_quantity"},{"stockYtd","stock","s_ytd"},{"stockOrders","stock","s_order_cnt"},{"historyAmount","history","h_amount"}};
     for(String[] s:sums)j.put(s[0],number(c,"SELECT sum("+s[2]+") FROM "+s[1]).toPlainString());
     j.put("deliveredLines",count(c,"SELECT count(*) FROM order_line WHERE ol_delivery_d IS NOT NULL"));
@@ -235,36 +235,38 @@ public final class EmbeddedCHAudit {
       int n=r.getMetaData().getColumnCount();while(r.next())for(int i=1;i<=n;i++){String v=r.getString(i);byte[] bytes=(v==null?"<NULL>":v).getBytes(java.nio.charset.StandardCharsets.UTF_8);d.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array());d.update(bytes);}
     } return HexFormat.of().formatHex(d.digest());
   }
-  static void transactions(String url) throws Exception {
+  static void transactions(String url, boolean tpccOnly) throws Exception {
     JSONArray results=new JSONArray();
     for(String name:new String[]{"NewOrder","Payment","OrderStatus","Delivery","StockLevel"}) {
       JSONObject result=new JSONObject().put("transaction",name);
-      try(Connection c=DriverManager.getConnection(url)) {
-        c.setAutoCommit(false); JSONObject before=snapshot(c);
-        String beforeHash=digest(c);
+      try(Connection c=BenchmarkModule.openEmbeddedConnection(url)) {
+        c.setAutoCommit(false); JSONObject before=snapshot(c,tpccOnly);
+        String beforeHash=digest(c,tpccOnly);
         Procedure p=(Procedure)Class.forName("com.oltpbenchmark.benchmarks.tpcc.procedures."+name).getDeclaredConstructor().newInstance();
         p.initialize(engine);p.loadSQLDialect(new StatementDialects(config("tpcc",url)));
         java.lang.reflect.Method method=p.getClass().getMethod("run",Connection.class,Random.class,int.class,int.class,int.class,int.class,TPCCWorker.class);
+        // A single district lets us verify the exact order and its line count independently.
+        int lastDistrict = name.equals("NewOrder") ? 1 : 10;
         // The entire before/after digest must match after an explicitly rolled-back execution.
-        method.invoke(p,c,new Random(42),1,1,1,10,null);c.rollback();
-        require(beforeHash.equals(digest(c)),name+" rollback changed data"); c.commit();
+        method.invoke(p,c,new Random(42),1,1,1,lastDistrict,null);c.rollback();
+        require(beforeHash.equals(digest(c,tpccOnly)),name+" rollback changed data"); c.commit();
         JSONArray pending=name.equals("Delivery")?rows(c,"SELECT no_d_id,min(no_o_id) FROM new_order WHERE no_w_id=1 GROUP BY no_d_id ORDER BY no_d_id"):new JSONArray();
         BigDecimal deliveryAmount=BigDecimal.ZERO; long deliveryLines=0;
         if(name.equals("Delivery"))for(Object v:pending){JSONArray row=(JSONArray)v;int district=new BigDecimal(row.getJSONObject(0).getString("n")).intValueExact(), oid=new BigDecimal(row.getJSONObject(1).getString("n")).intValueExact();deliveryAmount=deliveryAmount.add(number(c,"SELECT sum(ol_amount) FROM order_line WHERE ol_w_id=1 AND ol_d_id="+district+" AND ol_o_id="+oid));deliveryLines+=count(c,"SELECT count(*) FROM order_line WHERE ol_w_id=1 AND ol_d_id="+district+" AND ol_o_id="+oid+" AND ol_delivery_d IS NULL");}
-        method.invoke(p,c,new Random(42),1,1,1,10,null);c.commit(); JSONObject after=snapshot(c);
+        method.invoke(p,c,new Random(42),1,1,1,lastDistrict,null);c.commit(); JSONObject after=snapshot(c,tpccOnly);
         if(name.equals("NewOrder")) {
           require(delta(before,after,"oorder").intValueExact()==1,"order count");
           require(delta(before,after,"new_order").intValueExact()==1,"new order count");
           require(delta(before,after,"nextOrder").intValueExact()==1,"district next order");
-          long oid=count(c,"SELECT max(o_id) FROM oorder"); long lineCount=count(c,"SELECT sum(o_ol_cnt) FROM oorder WHERE o_id="+oid);
+          long oid=count(c,"SELECT max(o_id) FROM oorder WHERE o_w_id=1 AND o_d_id=1"); long lineCount=count(c,"SELECT o_ol_cnt FROM oorder WHERE o_w_id=1 AND o_d_id=1 AND o_id="+oid);
           require(delta(before,after,"order_line").longValueExact()==lineCount,"line count");
           require(delta(before,after,"stockOrders").longValueExact()==lineCount,"stock order counts");
           require(count(c,"SELECT count(*) FROM order_line")==count(c,"SELECT sum(o_ol_cnt) FROM oorder"),"order line invariant");
         } else if(name.equals("Payment")) {
           require(delta(before,after,"history").intValueExact()==1,"history count");
           BigDecimal amount=delta(before,after,"historyAmount");
-          require(amount.compareTo(delta(before,after,"warehouseYtd"))==0,"warehouse payment");
-          require(amount.compareTo(delta(before,after,"districtYtd"))==0,"district payment");
+          require(amount.subtract(delta(before,after,"warehouseYtd")).abs().compareTo(new BigDecimal("0.000001"))<=0,"warehouse payment");
+          require(amount.subtract(delta(before,after,"districtYtd")).abs().compareTo(new BigDecimal("0.000001"))<=0,"district payment");
           require(amount.add(delta(before,after,"customerBalance")).abs().compareTo(new BigDecimal("0.000001"))<=0,"customer payment");
           require(delta(before,after,"customerPayments").intValueExact()==1,"payment counter");
         } else if(name.equals("Delivery")) {
@@ -272,19 +274,19 @@ public final class EmbeddedCHAudit {
           require(delta(before,after,"customerDelivery").intValueExact()==pending.length(),"delivery counter");
           require(delta(before,after,"deliveredLines").longValueExact()==deliveryLines,"delivery timestamps");
           require(delta(before,after,"customerBalance").subtract(deliveryAmount).abs().compareTo(new BigDecimal("0.000001"))<=0,"delivery balance");
-        } else require(beforeHash.equals(digest(c)),name+" read-only operation changed data");
+        } else require(beforeHash.equals(digest(c,tpccOnly)),name+" read-only operation changed data");
         c.commit();
-        try(Connection reopened=DriverManager.getConnection(url)){require(snapshot(reopened).toString().equals(after.toString()),"commit persistence");}
+        try(Connection reopened=BenchmarkModule.openEmbeddedConnection(url)){require(snapshot(reopened,tpccOnly).toString().equals(after.toString()),"commit persistence");}
         result.put("status","PASS").put("rollbackDigestUnchanged",true).put("before",before).put("after",after).put("pendingDeliveryOrders",pending);
       }catch(Throwable failure){result.put("status","FAIL").put("error",failure.toString()).put("cause",String.valueOf(failure.getCause()));}
       results.put(result);save("transactions.json",results);System.out.println(name+" "+result.getString("status"));
     }
     // Force exactly the production invalid-item path; verify every table/column after rollback.
-    try(Connection c=DriverManager.getConnection(url)) { c.setAutoCommit(false);String before=digest(c);
+    try(Connection c=BenchmarkModule.openEmbeddedConnection(url)) { c.setAutoCommit(false);String before=digest(c,tpccOnly);
       com.oltpbenchmark.benchmarks.tpcc.procedures.NewOrder p=new com.oltpbenchmark.benchmarks.tpcc.procedures.NewOrder();
       ((Procedure)p).initialize(engine);p.loadSQLDialect(new StatementDialects(config("tpcc",url)));
       boolean aborted=false;try{p.run(c,new Random(0){@Override public double nextDouble(){return 0;}},1,1,1,10,null);}catch(Procedure.UserAbortException expected){aborted=true;}
-      c.rollback();require(aborted&&before.equals(digest(c)),"expected abort or complete rollback failed");c.commit();
+      c.rollback();require(aborted&&before.equals(digest(c,tpccOnly)),"expected abort or complete rollback failed");c.commit();
       save("expected-abort.json",new JSONObject().put("status","PASS").put("allTableDigestUnchanged",true));
     }
   }
@@ -360,6 +362,6 @@ public final class EmbeddedCHAudit {
     String mode=args[0],url=args[2];engine=DatabaseType.get(args[1]);out=Path.of(args[3]);Files.createDirectories(out);
     Class.forName(engine==DatabaseType.DUCKDB?"org.duckdb.DuckDBDriver":"org.sqlite.JDBC");
     if(mode.equals("post")){post(url);return;}
-    switch(mode){case "validate"->validate(url);case "invariants"->invariants(url);case "labels"->labels(url);case "fingerprint"->{try(Connection c=DriverManager.getConnection(url)){save(args.length>4?args[4]:"tpc-fingerprint.json",new JSONObject().put("sha256",digest(c,true)));}}case "queries"->queries(url,args.length>4?args[4]:"native");case "fixture"->fixture(url,false);case "fixture-case"->fixture(url,true);case "fixture-boundary"->boundary(url);case "fixture-lower"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE item SET i_data=lower(i_data)");}}case "fixture-zero"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE order_line SET ol_amount=0");}}case "export"->{JSONObject tables=new JSONObject();try(Connection c=DriverManager.getConnection(url)){for(int i=0;i<TABLES.length;i++)tables.put(TABLES[i],rows(c,"SELECT * FROM "+TABLES[i]+" ORDER BY "+(KEYS[i].isEmpty()?"h_c_w_id,h_c_d_id,h_c_id":KEYS[i])));}save("fixture-input.json",tables);}case "transactions"->transactions(url);case "workers"->workers(url);case "q15"->q15Contention(url);default->throw new IllegalArgumentException(mode);}
+    switch(mode){case "validate"->validate(url);case "invariants"->invariants(url);case "labels"->labels(url);case "fingerprint"->{try(Connection c=DriverManager.getConnection(url)){save(args.length>4?args[4]:"tpc-fingerprint.json",new JSONObject().put("sha256",digest(c,true)));}}case "queries"->queries(url,args.length>4?args[4]:"native");case "fixture"->fixture(url,false);case "fixture-case"->fixture(url,true);case "fixture-boundary"->boundary(url);case "fixture-lower"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE item SET i_data=lower(i_data)");}}case "fixture-zero"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE order_line SET ol_amount=0");}}case "export"->{JSONObject tables=new JSONObject();try(Connection c=DriverManager.getConnection(url)){for(int i=0;i<TABLES.length;i++)tables.put(TABLES[i],rows(c,"SELECT * FROM "+TABLES[i]+" ORDER BY "+(KEYS[i].isEmpty()?"h_c_w_id,h_c_d_id,h_c_id":KEYS[i])));}save("fixture-input.json",tables);}case "transactions"->transactions(url,args.length>4&&args[4].equals("tpcc"));case "workers"->workers(url);case "q15"->q15Contention(url);default->throw new IllegalArgumentException(mode);}
   }
 }

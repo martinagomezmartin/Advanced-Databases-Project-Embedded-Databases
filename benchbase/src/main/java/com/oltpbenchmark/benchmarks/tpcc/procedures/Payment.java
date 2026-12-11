@@ -25,6 +25,7 @@ import com.oltpbenchmark.benchmarks.tpcc.TPCCWorker;
 import com.oltpbenchmark.benchmarks.tpcc.pojo.Customer;
 import com.oltpbenchmark.benchmarks.tpcc.pojo.District;
 import com.oltpbenchmark.benchmarks.tpcc.pojo.Warehouse;
+import com.oltpbenchmark.types.DatabaseType;
 import java.math.BigDecimal;
 import java.sql.*;
 import java.util.ArrayList;
@@ -160,7 +161,8 @@ public class Payment extends TPCCProcedure {
 
     int districtID = TPCCUtil.randomNumber(terminalDistrictLowerID, terminalDistrictUpperID, gen);
 
-    float paymentAmount = (float) (TPCCUtil.randomNumber(100, 500000, gen) / 100.0);
+    int paymentCents = TPCCUtil.randomNumber(100, 500000, gen);
+    double paymentAmount = embedded() ? paymentCents / 100.0 : (float) (paymentCents / 100.0);
 
     updateWarehouse(conn, w_id, paymentAmount);
 
@@ -183,12 +185,12 @@ public class Payment extends TPCCProcedure {
           getCData(
               conn, w_id, districtID, customerDistrictID, customerWarehouseID, paymentAmount, c);
 
-      updateBalanceCData(conn, customerDistrictID, customerWarehouseID, c);
+      updateBalanceCData(conn, customerDistrictID, customerWarehouseID, c, paymentAmount);
 
     } else {
       // GoodCredit
 
-      updateBalance(conn, customerDistrictID, customerWarehouseID, c);
+      updateBalance(conn, customerDistrictID, customerWarehouseID, c, paymentAmount);
     }
 
     insertHistory(
@@ -307,7 +309,7 @@ public class Payment extends TPCCProcedure {
     }
   }
 
-  private void updateWarehouse(Connection conn, int w_id, float paymentAmount) throws SQLException {
+  private void updateWarehouse(Connection conn, int w_id, double paymentAmount) throws SQLException {
     try (PreparedStatement payUpdateWhse = this.getPreparedStatement(conn, payUpdateWhseSQL)) {
       payUpdateWhse.setBigDecimal(1, BigDecimal.valueOf(paymentAmount));
       payUpdateWhse.setInt(2, w_id);
@@ -347,7 +349,7 @@ public class Payment extends TPCCProcedure {
       Random gen,
       int customerDistrictID,
       int customerWarehouseID,
-      float paymentAmount)
+      double paymentAmount)
       throws SQLException {
     int y = TPCCUtil.randomNumber(1, 100, gen);
 
@@ -368,14 +370,15 @@ public class Payment extends TPCCProcedure {
               customerWarehouseID, customerDistrictID, TPCCUtil.getCustomerID(gen), conn);
     }
 
-    c.c_balance -= paymentAmount;
-    c.c_ytd_payment += paymentAmount;
+    float displayAmount = (float) paymentAmount;
+    c.c_balance -= displayAmount;
+    c.c_ytd_payment += displayAmount;
     c.c_payment_cnt += 1;
 
     return c;
   }
 
-  private void updateDistrict(Connection conn, int w_id, int districtID, float paymentAmount)
+  private void updateDistrict(Connection conn, int w_id, int districtID, double paymentAmount)
       throws SQLException {
     try (PreparedStatement payUpdateDist = this.getPreparedStatement(conn, payUpdateDistSQL)) {
       payUpdateDist.setBigDecimal(1, BigDecimal.valueOf(paymentAmount));
@@ -419,7 +422,7 @@ public class Payment extends TPCCProcedure {
       int districtID,
       int customerDistrictID,
       int customerWarehouseID,
-      float paymentAmount,
+      double paymentAmount,
       Customer c)
       throws SQLException {
 
@@ -464,14 +467,40 @@ public class Payment extends TPCCProcedure {
     }
   }
 
+  // Keep the customer balance arithmetic in the database on the embedded engines.
+  // The Customer object holds floats for the terminal display and loses cents at large balances.
+  public final SQLStmt applyPaymentSQL = new SQLStmt(
+      "UPDATE " + TPCCConstants.TABLENAME_CUSTOMER
+          + " SET C_BALANCE = C_BALANCE - ?, C_YTD_PAYMENT = C_YTD_PAYMENT + ?, C_PAYMENT_CNT = ?"
+          + " WHERE C_W_ID = ? AND C_D_ID = ? AND C_ID = ?");
+  public final SQLStmt applyPaymentCDataSQL = new SQLStmt(
+      "UPDATE " + TPCCConstants.TABLENAME_CUSTOMER
+          + " SET C_BALANCE = C_BALANCE - ?, C_YTD_PAYMENT = C_YTD_PAYMENT + ?, C_PAYMENT_CNT = ?, C_DATA = ?"
+          + " WHERE C_W_ID = ? AND C_D_ID = ? AND C_ID = ?");
+
+  private boolean embedded() {
+    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  }
+
+  private void bindBalance(PreparedStatement statement, Customer customer, double amount)
+      throws SQLException {
+    if (embedded()) {
+      BigDecimal payment = BigDecimal.valueOf(amount);
+      statement.setBigDecimal(1, payment);
+      statement.setBigDecimal(2, payment);
+    } else {
+      statement.setDouble(1, customer.c_balance);
+      statement.setDouble(2, customer.c_ytd_payment);
+    }
+    statement.setInt(3, customer.c_payment_cnt);
+  }
+
   private void updateBalanceCData(
-      Connection conn, int customerDistrictID, int customerWarehouseID, Customer c)
+      Connection conn, int customerDistrictID, int customerWarehouseID, Customer c, double paymentAmount)
       throws SQLException {
     try (PreparedStatement payUpdateCustBalCdata =
-        this.getPreparedStatement(conn, payUpdateCustBalCdataSQL)) {
-      payUpdateCustBalCdata.setDouble(1, c.c_balance);
-      payUpdateCustBalCdata.setDouble(2, c.c_ytd_payment);
-      payUpdateCustBalCdata.setInt(3, c.c_payment_cnt);
+        this.getPreparedStatement(conn, embedded() ? applyPaymentCDataSQL : payUpdateCustBalCdataSQL)) {
+      bindBalance(payUpdateCustBalCdata, c, paymentAmount);
       payUpdateCustBalCdata.setString(4, c.c_data);
       payUpdateCustBalCdata.setInt(5, customerWarehouseID);
       payUpdateCustBalCdata.setInt(6, customerDistrictID);
@@ -492,14 +521,12 @@ public class Payment extends TPCCProcedure {
   }
 
   private void updateBalance(
-      Connection conn, int customerDistrictID, int customerWarehouseID, Customer c)
+      Connection conn, int customerDistrictID, int customerWarehouseID, Customer c, double paymentAmount)
       throws SQLException {
 
     try (PreparedStatement payUpdateCustBal =
-        this.getPreparedStatement(conn, payUpdateCustBalSQL)) {
-      payUpdateCustBal.setDouble(1, c.c_balance);
-      payUpdateCustBal.setDouble(2, c.c_ytd_payment);
-      payUpdateCustBal.setInt(3, c.c_payment_cnt);
+        this.getPreparedStatement(conn, embedded() ? applyPaymentSQL : payUpdateCustBalSQL)) {
+      bindBalance(payUpdateCustBal, c, paymentAmount);
       payUpdateCustBal.setInt(4, customerWarehouseID);
       payUpdateCustBal.setInt(5, customerDistrictID);
       payUpdateCustBal.setInt(6, c.c_id);
@@ -525,7 +552,7 @@ public class Payment extends TPCCProcedure {
       int districtID,
       int customerDistrictID,
       int customerWarehouseID,
-      float paymentAmount,
+      double paymentAmount,
       String w_name,
       String d_name,
       Customer c)

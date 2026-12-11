@@ -79,10 +79,55 @@ public abstract class BenchmarkModule {
   // DATABASE CONNECTION
   // --------------------------------------------------------------------------
 
+  private static final String SQLITE_ATTACHMENT = "jdbc:duckdb:sqlite:";
+
+  /** Opens a fresh session against the original SQLite file, with no imported tables. */
+  public static Connection openEmbeddedConnection(String url) throws SQLException {
+    if (!url.startsWith(SQLITE_ATTACHMENT)) {
+      return DriverManager.getConnection(url);
+    }
+    String attachment = url.substring(SQLITE_ATTACHMENT.length());
+    boolean readOnly = attachment.startsWith("ro:");
+    if (!readOnly && !attachment.startsWith("rw:")) {
+      throw new SQLException("SQLite attachment URL requires ro: or rw:");
+    }
+    Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+    try (var statement = connection.createStatement()) {
+      String extensionHome = System.getenv("DUCKDB_EXTENSION_HOME");
+      if (extensionHome != null) {
+        statement.execute("SET home_directory = " + sqlLiteral(extensionHome));
+      }
+      String spillRoot = System.getenv("BENCHMARK_SPILL_DIR");
+      if (spillRoot == null) {
+        spillRoot = System.getProperty("java.io.tmpdir");
+      }
+      String spillPath =
+          java.nio.file.Path.of(spillRoot, "duckdb-sqlite-" + java.util.UUID.randomUUID()).toString();
+      statement.execute("SET temp_directory = " + sqlLiteral(spillPath));
+      statement.execute("LOAD sqlite");
+      statement.execute(
+          "ATTACH " + sqlLiteral(attachment.substring(3)) + " AS benchmark_storage (TYPE SQLITE"
+              + (readOnly ? ", READ_ONLY)" : ")"));
+      statement.execute("USE benchmark_storage");
+      return connection;
+    } catch (SQLException failure) {
+      try {
+        connection.close();
+      } catch (SQLException cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
+  }
+
+  private static String sqlLiteral(String value) {
+    return "'" + value.replace("'", "''") + "'";
+  }
+
   public final Connection makeConnection() throws SQLException {
 
     if (StringUtils.isEmpty(workConf.getUsername())) {
-      return DriverManager.getConnection(workConf.getUrl());
+      return openEmbeddedConnection(workConf.getUrl());
     } else {
       return DriverManager.getConnection(
           workConf.getUrl(), workConf.getUsername(), workConf.getPassword());

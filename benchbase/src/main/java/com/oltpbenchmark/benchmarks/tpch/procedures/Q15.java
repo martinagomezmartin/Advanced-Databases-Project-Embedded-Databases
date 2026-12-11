@@ -19,6 +19,7 @@ package com.oltpbenchmark.benchmarks.tpch.procedures;
 
 import com.oltpbenchmark.api.SQLStmt;
 import com.oltpbenchmark.util.RandomGenerator;
+import com.oltpbenchmark.types.DatabaseType;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -74,6 +75,10 @@ public class Q15 extends GenericQuery {
 
   @Override
   public void run(Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException {
+    if (embedded()) {
+      super.run(conn, rand, scaleFactor);
+      return;
+    }
     // With this query, we have to set up a view before we execute the
     // query, then drop it once we're done.
     try (Statement stmt = conn.createStatement()) {
@@ -95,9 +100,24 @@ public class Q15 extends GenericQuery {
     }
   }
 
+  private boolean embedded() {
+    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  }
+
   @Override
   protected PreparedStatement getStatement(
       Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException {
-    return this.getPreparedStatement(conn, query_stmt);
+    if (!embedded()) {
+      return this.getPreparedStatement(conn, query_stmt);
+    }
+    int year = rand.number(1993, 1997);
+    int month = rand.number(1, year == 1997 ? 10 : 12);
+    String date = String.format("%d-%02d-01", year, month);
+    String definition = createview_stmt.getSQL().split("(?i)\\s+AS\\s+", 2)[1];
+    PreparedStatement statement = conn.prepareStatement(
+        "WITH revenue0(supplier_no, total_revenue) AS (" + definition + ") " + query_stmt.getSQL());
+    statement.setString(1, date);
+    statement.setString(2, date);
+    return statement;
   }
 }

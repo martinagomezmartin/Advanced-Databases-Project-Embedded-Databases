@@ -18,7 +18,9 @@
 package com.oltpbenchmark.benchmarks.chbenchmark.queries;
 
 import com.oltpbenchmark.api.SQLStmt;
+import com.oltpbenchmark.types.DatabaseType;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 
@@ -57,7 +59,27 @@ public class Q15 extends GenericQuery {
     return query_stmt;
   }
 
+  private boolean embedded() {
+    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  }
+
+  @Override
+  public PreparedStatement prepareQuery(Connection conn) throws SQLException {
+    if (!embedded()) {
+      return super.prepareQuery(conn);
+    }
+    // Keep the dialect's SELECT, but scope the relation to the statement for embedded readers.
+    String definition = createview_stmt.getSQL().split("(?i)\\s+AS\\s+", 2)[1];
+    return conn.prepareStatement(
+        "WITH revenue0(supplier_no, total_revenue) AS (" + definition + ") " + query_stmt.getSQL());
+  }
+
+  @Override
   public void run(Connection conn) throws SQLException {
+    if (embedded()) {
+      super.run(conn);
+      return;
+    }
     // With this query, we have to set up a view before we execute the
     // query, then drop it once we're done.
     try (Statement stmt = conn.createStatement()) {

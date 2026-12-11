@@ -37,16 +37,23 @@ def main(argv=None):
     output.mkdir(parents=True,exist_ok=False)
     inclusion=[]
     for row in experiments:
-        included=row["status"] in ("PASS","PARTIAL") and number(row,"measured_seconds") is not None
+        superseded = row.get("superseded") == "True"
+        included = (not superseded and row["status"] in ("PASS","PARTIAL")
+                    and number(row,"measured_seconds") is not None)
         inclusion.append(dict(experiment_id=row["experiment_id"],status=row["status"],included=included,
-                              reason="Completed measurement; PARTIAL errors/coverage retained" if included else row.get("error") or "No valid completed measurement"))
+                              reason="Completed measurement; PARTIAL errors/coverage retained" if included else ("Superseded by another measured attempt of this case" if superseded else row.get("error") or "No valid completed measurement")))
     with (output/"inclusions.csv").open("w",newline="",encoding="utf-8") as f:
         w=csv.DictWriter(f,fieldnames=list(inclusion[0]));w.writeheader();w.writerows(inclusion)
     allowed={x["experiment_id"] for x in inclusion if x["included"]}
     valid=[r for r in experiments if r["experiment_id"] in allowed]
     statistics_rows=[]
+    all_engines = ("sqlite", "duckdb", "duckdb-sqlite", "dual")
+    engines = [engine for engine in all_engines if any(row["engine"] == engine for row in experiments)]
+    bar_width = .8 / max(len(engines), 1)
+    def shift(index):
+        return (index - (len(engines) - 1) / 2) * bar_width
     def label(row):
-        return f"{row['workload']} s{row['scale']} T{row['oltp_clients']}/A{row['olap_clients']} {row['configuration_key'][:5]} env{row['environment_key'][:4]}"
+        return f"{row.get('benchmark', 'ch')} {row['workload']} s{row['scale']} T{row['oltp_clients']}/A{row['olap_clients']} {row['configuration_key'][:5]} env{row['environment_key'][:4]}"
     def bars(rows,field,title,unit,name,transform=None):
         groups={}
         for row in rows:
@@ -55,15 +62,15 @@ def main(argv=None):
                 groups.setdefault((label(row),row["engine"]),[]).append(v)
         fig,ax=plt.subplots(figsize=(max(8,min(24,len(groups)*.8)),5))
         labels=sorted({key[0] for key in groups})
-        for n,engine in enumerate(("sqlite","duckdb")):
+        for n,engine in enumerate(engines):
             xs=[];ys=[];sd=[];ns=[]
             for i,category in enumerate(labels):
                 values=groups.get((category,engine),[])
                 if not values: continue
                 mean,spread,count=summarize(values)
-                xs.append(i+(n-.5)*.36);ys.append(mean);sd.append(spread if spread is not None else 0);ns.append(count)
+                xs.append(i+shift(n));ys.append(mean);sd.append(spread if spread is not None else 0);ns.append(count)
                 statistics_rows.append(dict(plot=name,group=category,engine=engine,metric=field,mean=mean,sd=spread,valid_repetitions=count,unit=unit))
-            ax.bar(xs,ys,width=.36,label=engine)
+            ax.bar(xs,ys,width=bar_width,label=engine)
             errors=[(x,y,s) for x,y,s,nrep in zip(xs,ys,sd,ns) if nrep>1]
             if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
             for x,y,nrep in zip(xs,ys,ns):ax.annotate(f"n={nrep}",(x,y),xytext=(0,5),textcoords="offset points",ha="center",fontsize=8)
@@ -98,15 +105,15 @@ def main(argv=None):
     for condition,env in conditions:
         rows=[r for r in query_rows if (r["configuration_key"],r["environment_key"])==(condition,env)]
         fig,ax=plt.subplots(figsize=(13,5))
-        for offset,engine in enumerate(("sqlite","duckdb")):
+        for offset,engine in enumerate(engines):
             xs=[];means=[];spreads=[]
             for q in range(1,23):
                 values=[number(r,"mean_success_latency_ms") for r in rows if r["engine"]==engine and r["name"]==f"Q{q}"]
                 values=[v for v in values if v is not None]
                 if not values:continue
-                mean,sd,n=summarize(values);xs.append(q+(offset-.5)*.35);means.append(mean);spreads.append(sd)
+                mean,sd,n=summarize(values);xs.append(q+shift(offset));means.append(mean);spreads.append(sd)
                 statistics_rows.append(dict(plot="query-"+condition,group=f"Q{q}",engine=engine,metric="mean_success_latency_ms",mean=mean,sd=sd,valid_repetitions=n,unit="ms"))
-            ax.bar(xs,means,width=.35,label=engine)
+            ax.bar(xs,means,width=bar_width,label=engine)
             errors=[(x,y,s) for x,y,s in zip(xs,means,spreads) if s is not None]
             if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=2)
         ax.set_xticks(range(1,23),[f"Q{q}" for q in range(1,23)],rotation=45)
@@ -121,10 +128,10 @@ def main(argv=None):
         rows=[r for r in analytical if (r["comparison_key"],r["environment_key"])==(comparison,env)]
         fig,ax=plt.subplots(figsize=(7,5))
         any_values=False
-        for engine in ("sqlite","duckdb"):
+        for engine in engines:
             xs=[];ys=[];sd=[]
-            for size in sorted({int(r["scale"]) for r in rows}):
-                values=[number(r,"olap_mean_success_latency_ms") for r in rows if r["engine"]==engine and int(r["scale"])==size]
+            for size in sorted({float(r["scale"]) for r in rows}):
+                values=[number(r,"olap_mean_success_latency_ms") for r in rows if r["engine"]==engine and float(r["scale"])==size]
                 values=[v for v in values if v is not None]
                 if not values:continue
                 mean,spread,n=summarize(values);xs.append(size);ys.append(mean);sd.append(spread);any_values=True
@@ -133,7 +140,7 @@ def main(argv=None):
                 ax.plot(xs,ys,marker="o",label=engine)
                 errors=[(x,y,s) for x,y,s in zip(xs,ys,sd) if s is not None]
                 if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
-        ax.set_xlabel("warehouses");ax.set_ylabel("ms, successful query mean per repetition ± SD")
+        ax.set_xlabel("TPC-H scale factor" if rows[0].get("benchmark") == "tpch" else "warehouses");ax.set_ylabel("ms, successful query mean per repetition ± SD")
         ax.set_ylim(bottom=0)
         ax.set_title("Analytical time across sizes (sampled query mix)")
         if any_values:ax.legend()
@@ -146,7 +153,7 @@ def main(argv=None):
         w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(statistics_rows)
     (output/"README.txt").write_text(
         f"Input experiments: {len(experiments)}; completed measurements included: {len(valid)}.\n"
-        "PASS and PARTIAL measurements retained; FAIL/RUNNING excluded with explicit reasons in inclusions.csv.\n"
+        "PASS and PARTIAL measurements retained; failed, unsupported, interrupted and superseded attempts excluded with explicit reasons in inclusions.csv.\n"
         "Each plotted value is a mean of available repetition-level metrics, error bars are sample SD, n is in statistics.csv.\n"
         "With one repetition, SD is missing in statistics.csv and no error bar is drawn; it is not evidence of zero variability.\n"
         "No percentiles are pooled or calculated from aggregated percentiles. Missing latencies/resources are omitted, not zero.\n"

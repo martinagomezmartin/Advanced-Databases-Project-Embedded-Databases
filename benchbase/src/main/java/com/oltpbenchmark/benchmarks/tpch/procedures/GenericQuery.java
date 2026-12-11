@@ -34,6 +34,11 @@ public abstract class GenericQuery extends Procedure {
   protected abstract PreparedStatement getStatement(
       Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException;
 
+  public final PreparedStatement prepareQuery(Connection conn, RandomGenerator rand, double scaleFactor)
+      throws SQLException {
+    return getStatement(conn, rand, scaleFactor);
+  }
+
   public void run(Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException {
     try (PreparedStatement stmt = getStatement(conn, rand, scaleFactor)) {
       try (ResultSet rs = stmt.executeQuery()) {

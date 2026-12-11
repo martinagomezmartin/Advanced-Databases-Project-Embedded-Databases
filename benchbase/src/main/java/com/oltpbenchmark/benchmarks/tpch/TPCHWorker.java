@@ -32,8 +32,8 @@ public final class TPCHWorker extends Worker<TPCHBenchmark> {
 
   public TPCHWorker(TPCHBenchmark benchmarkModule, int id) {
     super(benchmarkModule, id);
-    this.rng().setSeed(15721);
-    rand = new RandomGenerator(this.rng().nextInt());
+    int seed = this.configuration.getRandomSeed();
+    rand = new RandomGenerator((seed == -1 ? 15721 : seed) + id);
   }
 
   @Override

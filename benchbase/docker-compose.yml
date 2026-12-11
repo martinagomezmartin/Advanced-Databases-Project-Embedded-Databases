@@ -6,6 +6,7 @@ services:
       target: benchmark
       args:
         SOURCE_REVISION: ${SOURCE_REVISION:-unrecorded}
+    network_mode: none
     cpus: ${BENCHMARK_CPUS:-2}
     mem_limit: ${BENCHMARK_MEMORY:-4g}
     memswap_limit: ${BENCHMARK_MEMORY:-4g}

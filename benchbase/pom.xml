@@ -58,7 +58,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>sqlite</classifier>
+                <benchbase.classifier>sqlite</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -77,7 +77,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>duckdb</classifier>
+                <benchbase.classifier>duckdb</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -97,7 +97,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>postgres</classifier>
+                <benchbase.classifier>postgres</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -117,7 +117,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>mysql</classifier>
+                <benchbase.classifier>mysql</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -138,7 +138,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>oracle</classifier>
+                <benchbase.classifier>oracle</benchbase.classifier>
             </properties>
             <dependencies>
                 <!-- https://mvnrepository.com/artifact/com.oracle.database.jdbc/ojdbc11 -->
@@ -159,7 +159,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>mariadb</classifier>
+                <benchbase.classifier>mariadb</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -179,7 +179,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>spanner</classifier>
+                <benchbase.classifier>spanner</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -199,7 +199,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>cockroachdb</classifier>
+                <benchbase.classifier>cockroachdb</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -219,7 +219,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>phoenix</classifier>
+                <benchbase.classifier>phoenix</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -239,7 +239,7 @@
                 </property>
             </activation>
             <properties>
-                <classifier>sqlserver</classifier>
+                <benchbase.classifier>sqlserver</benchbase.classifier>
             </properties>
             <dependencies>
                 <dependency>
@@ -438,7 +438,7 @@
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.4.2</version>
                 <configuration>
-                    <classifier>${classifier}</classifier>
+                    <classifier>${benchbase.classifier}</classifier>
                     <archive>
                         <manifest>
                             <addClasspath>true</addClasspath>
@@ -456,7 +456,7 @@
                 <version>3.7.1</version>
                 <configuration>
                     <appendAssemblyId>false</appendAssemblyId>
-                    <finalName>${project.artifactId}-${classifier}</finalName>
+                    <finalName>${project.artifactId}-${benchbase.classifier}</finalName>
                     <recompressZippedFiles>false</recompressZippedFiles>
                     <descriptors>${descriptors}</descriptors>
                 </configuration>

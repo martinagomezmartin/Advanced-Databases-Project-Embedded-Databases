@@ -1,0 +1,61 @@
+<?xml version="1.0"?>
+<dialects>
+  <dialect type="DUCKDB">
+    <!-- Bound the join intermediates when the SQLite scanner has limited statistics. -->
+    <procedure name="Q5">
+      <statement name="query_stmt">
+        WITH eligible_stock AS MATERIALIZED (
+            SELECT s_w_id, s_i_id, su_nationkey, n_name
+            FROM stock
+            JOIN supplier ON su_suppkey = MOD(s_w_id * s_i_id, 10000)
+            JOIN nation ON su_nationkey = n_nationkey
+            JOIN region ON n_regionkey = r_regionkey
+            WHERE r_name = 'Europe'
+        ),
+        eligible_lines AS MATERIALIZED (
+            SELECT l.ol_w_id, l.ol_i_id, l.ol_amount,
+                ASCII(SUBSTRING(c.c_state, 1, 1)) AS customer_nation
+            FROM oorder o
+            JOIN order_line l ON l.ol_w_id = o.o_w_id AND l.ol_d_id = o.o_d_id AND l.ol_o_id = o.o_id
+            JOIN customer c ON c.c_w_id = o.o_w_id AND c.c_d_id = o.o_d_id AND c.c_id = o.o_c_id
+            WHERE o.o_entry_d >= '2007-01-02 00:00:00.000000'
+        )
+        SELECT n_name, SUM(ol_amount) AS revenue
+        FROM eligible_lines
+        JOIN eligible_stock ON s_w_id = ol_w_id AND s_i_id = ol_i_id AND su_nationkey = customer_nation
+        GROUP BY n_name
+        ORDER BY revenue DESC
+      </statement>
+    </procedure>
+    <procedure name="Q7">
+      <statement name="query_stmt">
+        SELECT su_nationkey AS supp_nation, substring(c_state from 1 for 1) AS cust_nation, extract(YEAR
+        FROM CAST(o_entry_d AS TIMESTAMP)) AS l_year, sum(ol_amount) AS revenue
+        FROM supplier, stock, order_line, oorder, customer, nation n1, nation n2
+        WHERE ol_supply_w_id = s_w_id AND ol_i_id = s_i_id AND MOD ((s_w_id * s_i_id), 10000) = su_suppkey AND ol_w_id = o_w_id AND ol_d_id = o_d_id AND ol_o_id = o_id AND c_id = o_c_id AND c_w_id = o_w_id AND c_d_id = o_d_id AND su_nationkey = n1.n_nationkey AND ascii(substring(c_state from  1  for  1)) = n2.n_nationkey AND ((n1.n_name = 'Germany' AND n2.n_name = 'Cambodia') OR (n1.n_name = 'Cambodia' AND n2.n_name = 'Germany'))
+        GROUP BY su_nationkey, cust_nation, l_year
+        ORDER BY su_nationkey, cust_nation, l_year
+      </statement>
+    </procedure>
+    <procedure name="Q8">
+      <statement name="query_stmt">
+        SELECT extract(YEAR
+        FROM CAST(o_entry_d AS TIMESTAMP)) AS l_year, sum(CASE WHEN n2.n_name = 'Germany' THEN ol_amount ELSE 0 END) / NULLIF(sum(ol_amount), 0) AS mkt_share
+        FROM item, supplier, stock, order_line, oorder, customer, nation n1, nation n2, region
+        WHERE i_id = s_i_id AND ol_i_id = s_i_id AND ol_supply_w_id = s_w_id AND MOD ((s_w_id * s_i_id), 10000) = su_suppkey AND ol_w_id = o_w_id AND ol_d_id = o_d_id AND ol_o_id = o_id AND c_id = o_c_id AND c_w_id = o_w_id AND c_d_id = o_d_id AND n1.n_nationkey = ascii(substring(c_state from  1  for  1)) AND n1.n_regionkey = r_regionkey AND ol_i_id &lt; 1000 AND r_name = 'Europe' AND su_nationkey = n2.n_nationkey AND i_data LIKE '%b' AND i_id = ol_i_id
+        GROUP BY l_year
+        ORDER BY l_year
+      </statement>
+    </procedure>
+    <procedure name="Q9">
+      <statement name="query_stmt">
+        SELECT n_name, extract(YEAR
+        FROM CAST(o_entry_d AS TIMESTAMP)) AS l_year, sum(ol_amount) AS sum_profit
+        FROM item, stock, supplier, order_line, oorder, nation
+        WHERE ol_i_id = s_i_id AND ol_supply_w_id = s_w_id AND MOD ((s_w_id * s_i_id), 10000) = su_suppkey AND ol_w_id = o_w_id AND ol_d_id = o_d_id AND ol_o_id = o_id AND ol_i_id = i_id AND su_nationkey = n_nationkey AND i_data LIKE '%bb'
+        GROUP BY n_name, l_year
+        ORDER BY n_name, l_year DESC
+      </statement>
+    </procedure>
+  </dialect>
+</dialects>

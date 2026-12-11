@@ -38,6 +38,7 @@ import com.oltpbenchmark.benchmarks.tpch.util.PartSupplierGenerator;
 import com.oltpbenchmark.benchmarks.tpch.util.RegionGenerator;
 import com.oltpbenchmark.benchmarks.tpch.util.SupplierGenerator;
 import com.oltpbenchmark.catalog.Table;
+import com.oltpbenchmark.types.DatabaseType;
 import com.oltpbenchmark.util.SQLUtil;
 import java.sql.*;
 import java.util.ArrayList;
@@ -365,7 +366,9 @@ public final class TPCHLoader extends Loader<TPCHBenchmark> {
       PreparedStatement prepStmt,
       List<Iterable<List<Object>>> generators,
       CastTypes[] types,
-      String tableName) {
+      String tableName) throws SQLException {
+    boolean sqlite = getDatabaseType() == DatabaseType.SQLITE;
+    if (sqlite) conn.setAutoCommit(false);
     for (Iterable<List<Object>> generator : generators) {
       try {
         int recordsRead = 0;
@@ -383,7 +386,11 @@ public final class TPCHLoader extends Loader<TPCHBenchmark> {
                 prepStmt.setString(idx + 1, (String) elems.get(idx));
                 break;
               case DATE:
-                prepStmt.setDate(idx + 1, (Date) elems.get(idx));
+                if (sqlite) {
+                  prepStmt.setString(idx + 1, elems.get(idx).toString());
+                } else {
+                  prepStmt.setDate(idx + 1, (Date) elems.get(idx));
+                }
                 break;
               default:
                 throw new RuntimeException("Unrecognized type for prepared statement");
@@ -402,7 +409,17 @@ public final class TPCHLoader extends Loader<TPCHBenchmark> {
         }
 
         prepStmt.executeBatch();
-      } catch (Exception e) {
+        if (sqlite) conn.commit();
+        prepStmt.clearBatch();
+      } catch (SQLException | RuntimeException e) {
+        if (sqlite) {
+          try {
+            conn.rollback();
+          } catch (SQLException rollbackFailure) {
+            e.addSuppressed(rollbackFailure);
+          }
+          throw e;
+        }
         LOG.error(e.getMessage(), e);
       }
     }

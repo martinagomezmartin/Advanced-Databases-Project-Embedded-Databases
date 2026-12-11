@@ -133,7 +133,7 @@ public class DBWorkload {
       // Pull in database configuration
       wrkld.setDatabaseType(DatabaseType.get(xmlConfig.getString("type")));
       wrkld.setDriverClass(xmlConfig.getString("driver"));
-      wrkld.setUrl(xmlConfig.getString("url"));
+      wrkld.setUrl(xmlConfig.getString("url" + pluginTest, xmlConfig.getString("url[not(@bench)]")));
       wrkld.setUsername(xmlConfig.getString("username"));
       wrkld.setPassword(xmlConfig.getString("password"));
       wrkld.setRandomSeed(xmlConfig.getInt("randomSeed", -1));

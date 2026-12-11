@@ -18,9 +18,7 @@
                 AND S_W_ID = ?
             </statement>
         </procedure>
-        <!-- Float-derived BigDecimal bindings can have scale 13+. Fix the operand
-             scale to the schema's cents before arithmetic, preventing DuckDB's
-             inferred decimal type from narrowing the existing balance. -->
+        <!-- Keep the addition's inferred precision at the schema's cent scale. -->
         <procedure name="Payment">
             <statement name="payUpdateWhseSQL">
                 UPDATE WAREHOUSE SET W_YTD = W_YTD + CAST(? AS DECIMAL(12,2))
@@ -29,6 +27,18 @@
             <statement name="payUpdateDistSQL">
                 UPDATE DISTRICT SET D_YTD = D_YTD + CAST(? AS DECIMAL(12,2))
                 WHERE D_W_ID = ? AND D_ID = ?
+            </statement>
+        </procedure>
+        <procedure name="OrderStatus">
+            <statement name="ordStatGetNewestOrdSQL">
+                SELECT O_ID, O_CARRIER_ID, CAST(O_ENTRY_D AS TIMESTAMP) AS O_ENTRY_D
+                FROM OORDER WHERE O_W_ID = ? AND O_D_ID = ? AND O_C_ID = ?
+                ORDER BY O_ID DESC LIMIT 1
+            </statement>
+            <statement name="ordStatGetOrderLinesSQL">
+                SELECT OL_I_ID, OL_SUPPLY_W_ID, OL_QUANTITY, OL_AMOUNT,
+                    CAST(OL_DELIVERY_D AS TIMESTAMP) AS OL_DELIVERY_D
+                FROM ORDER_LINE WHERE OL_O_ID = ? AND OL_D_ID = ? AND OL_W_ID = ?
             </statement>
         </procedure>
         <procedure name="Delivery">

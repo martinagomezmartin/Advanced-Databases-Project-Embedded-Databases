@@ -82,3 +82,9 @@ CREATE TABLE lineitem ( l_orderkey    INTEGER NOT NULL,
                         l_shipinstruct CHAR(25) NOT NULL,
                         l_shipmode     CHAR(10) NOT NULL,
                         l_comment      VARCHAR(44) NOT NULL);
+
+-- Give the embedded engines matching access paths for the correlated TPC-H subqueries.
+CREATE INDEX lineitem_orderkey_idx ON lineitem (l_orderkey);
+CREATE INDEX lineitem_partsupp_idx ON lineitem (l_partkey, l_suppkey);
+CREATE INDEX orders_custkey_idx ON orders (o_custkey);
+CREATE INDEX partsupp_partkey_idx ON partsupp (ps_partkey);

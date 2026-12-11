@@ -1,13 +1,59 @@
-# SQLite and DuckDB: portable CH-benCHmark experiments
+# Embedded database experiment guide
 
-Run the commands below **from `benchbase/`**, which has its own Dockerfile and
-`docker-compose.yml`. The parent project's Python/C-generator Docker environment
-is retained separately; it is not the BenchBase benchmark environment.
+## Run the campaign from the repository root
 
-This is a university comparison of embedded architectures, not TPC-C certification
-or a claim of production-grade DuckDB support. The earlier detailed correctness
-audit is [VALIDATION_REPORT.md](VALIDATION_REPORT.md); the smaller follow-up and
-what was actually tested are in [PORTABILITY_VERIFICATION.md](PORTABILITY_VERIFICATION.md).
+Use Bash, Python 3, Git, and Docker with Compose v2 on the local measurement host. The benchmark and analysis images contain their own Java and Python dependencies. Use local disk for the host output directory.
+
+```sh
+./run.sh dry-run
+./run.sh check
+./run.sh quick
+./run.sh standard
+```
+
+`./run.sh` is equivalent to `./run.sh standard`. Edit the settings at the top of [run.sh](../run.sh) for engines, benchmarks, CH modes, scales, terminals, rates, weights, repetitions, warm-up, duration, seed, resources, and output. The script generates a suite for `benchmark/run.py` from these settings. The default standard campaign has 495 cases and 10 hours 18 minutes 45 seconds of configured warm-up and measurement. Preparation, validation, JVM startup, query drain, complete TPC-H sweeps, and analysis add wall time. OLTP and mixed workloads use 1, 2, 4, and 8 OLTP clients. Analytical-only workloads run once per engine, scale, and repetition with one OLAP client.
+
+| Command | Scope |
+|---|---|
+| `./run.sh dry-run` | Print the ordered standard plan and unsupported combinations locally, without Docker or writes to the output directory |
+| `./run.sh check` | Probe drivers and storage, prepare quick-scale snapshots, verify queries and transactions, and write validation evidence without timed trials |
+| `./run.sh quick` | Run one short repetition at the quick scale of every enabled combination and generate plots |
+| `./run.sh tpcc`, `./run.sh tpch`, `./run.sh ch` | Run the selected benchmark with the standard settings |
+| `./run.sh resume` | Resume the latest measurement campaign in its original order, retaining matching PASS cases |
+| `./run.sh analysis` | Rebuild consolidated CSVs from the latest measurement campaign and render plots again |
+
+`OUTPUT_DIR=/absolute/path ./run.sh quick` selects a different host storage root. Reuse that setting for resume and analysis. Set `BUILD_IMAGES=0` to reuse existing local images and `GENERATE_PLOTS=0` to defer plotting. Resume reuses the existing image by default. It requires the same source/helper/dependency and extension hashes, host identity, and resource limits.
+
+### Workloads and storage
+
+| Configuration | Standalone TPC-C | Standalone TPC-H | CH OLTP / OLAP / mixed |
+|---|---|---|---|
+| SQLite | SQLite JDBC | SQLite JDBC | SQLite JDBC |
+| DuckDB | DuckDB JDBC | DuckDB JDBC | DuckDB JDBC |
+| DuckDB over SQLite | SQLite extension, writable attachment | SQLite extension, read-only attachment | Writable / read-only / both connections use the SQLite extension |
+| Dual | Unsupported | Unsupported | Unsupported on the pinned in-process drivers |
+
+Adding `dual` to `ENGINES` records the optional configuration as `UNSUPPORTED`. An overlapping TPC-C/CH smoke using both SQLite libraries in one JVM ended in a native SQLite JDBC SIGBUS under WAL. Separate-process scheduling and result coordination would be needed to evaluate this option. SQLite serializes writers. The extension preflight exercises direct reads, rollback, and commit visibility across two connections. An unavailable extension or failed capability probe is recorded before the corresponding cases. Query or transaction validation errors fail the affected case, with raw evidence retained. Other cases continue. The build obtains the signed SQLite extension for DuckDB 1.5.6, records its platform binary hash, and runs benchmark containers without a network. [DuckDB SQLite extension documentation](https://duckdb.org/docs/1.5/core_extensions/sqlite)
+
+Standalone TPC-C runs only the TPC-C plugin and tables. TPC-H uses its own generator, schema, scale factor, and Q1–Q22 procedures. Its quick scale is SF 0.01 and the default standard scales are SF 0.01, 0.1, and 1. The upstream generator can produce duplicate supplier keys at smaller scales, so the runner requires at least SF 0.01. TPC-C and CH use integer warehouse counts. Each TPC-H repetition runs a fixed-duration serial workload, followed by a separate BenchBase serial sweep that attempts Q1–Q22 in order and records its results under `tpch-sweep/`. The sweep uses BenchBase’s cold/hot query pairs. It does not contribute to the fixed-window throughput or latency. The consolidated CSV reports both missing timed queries and the sweep completion count. TPC-H and CH Q15 use statement-scoped CTEs on the embedded engines. This lets analytical clients share a database and lets extension readers open it read-only.
+Embedded CH Q21 compares each line to the maximum delivery date of its order, retaining ties. All embedded configurations use the same equivalent formulation to avoid a large correlated self-join on attached storage. SQLite stores its TPC-C timestamps as ISO text, which the extension can write.
+
+### Correctness and repeatability
+
+- Data loads once through SQLite per benchmark, scale, and seed. The typed logical digest must match after offline import into native DuckDB. Attachment cases also check the digest through DuckDB's SQLite type mapping. Each repetition restores and hashes a fresh copy.
+- Preflight checks overlapping read/write isolation, rollback, and commit visibility. Native writer probes also check conflicting updates. On a disposable snapshot copy, the TPC-C audit checks all five procedures, commits, rollbacks, expected invalid-item aborts, and transaction invariants.
+- The query gate fully consumes all 22 queries on the actual SQL path for each enabled analytical engine. TPC-H uses deterministic parameter samples from the configured seed. Results are compared to native SQLite as typed row multisets, with absolute tolerance `1e-6` plus relative tolerance `1e-12` for numerics. The check covers sampled parameters and result contents. Timed runs can sample different parameters, and live schedules vary with the engine.
+- All cases share the configured container limits and JVM heap. SQLite-backed snapshots use WAL journaling. SQLite JDBC uses FULL synchronous, foreign keys, case-sensitive ASCII LIKE, and a 3000 ms busy timeout. DuckDB's native checkpoint, cache, threading and isolation behavior and the SQLite extension's storage behavior are part of the configurations being compared. WAL lets read-only attachments open the same file during a native SQLite commit. Snapshots are closed and checked for nonempty WAL or journal files before copying. Snapshot copying and validation warm host caches. The protocol checks normal-close persistence.
+- A short case may have no successful analytical operation inside the measurement window, or a busy/conflict error during overlap. It remains `PARTIAL` and is eligible for retry. The full campaign needs validation on the measurement host at the selected scales and concurrency.
+
+Results persist under `OUTPUT_DIR/campaigns/<campaign-id>/`. The manifest records ordered cases, configuration, environment, statuses, and attempts. Each attempt keeps its XML, raw outputs, logs, database copy, and integrity reports. Snapshot and preflight evidence remain under the same output root. Four consolidated CSVs appear under `results/`, with PNG/SVG plots, statistics and inclusion records under `plots/`. Failed, partial, unsupported, interrupted, and superseded attempts remain visible in the CSVs. A newer measured attempt replaces the prior attempt for plotting that case. Exit status 2 means at least one requested case could not complete successfully.
+
+## Direct BenchBase / Compose reference
+
+The commands below run from `benchbase/` and retain the legacy native CH suites in
+[benchmark/suites.json](benchmark/suites.json). The direct interface is also useful
+for single benchmark debugging. The repository root has a separate legacy Python
+and C-generator Compose environment.
 
 ## 1. New-machine prerequisites and build
 
@@ -86,7 +132,7 @@ docker compose run --rm benchmark --help
 | `--warmup` | `10` | Warmup seconds, nonnegative integer |
 | `--repetitions` | `1` | Each restores a pristine database copy |
 | `--oltp-clients` | `1` | Active TPC-C clients in OLTP/mixed |
-| `--olap-clients` | `1` | Must remain1: shared Q15 view is unsafe with multiple analytical clients |
+| `--olap-clients` | `1` | Active analytical clients, default 1 |
 | `--rate` | `unlimited` | Positive integer operations/s **per active workload**, or `unlimited` |
 | `--seed` | `42` | Integer0..2147483647; same seed/snapshot per comparison |
 | `--retry-attempts` | `1` | Maximum attempts, not additional retries; see policy below |
@@ -140,7 +186,7 @@ docker compose run --rm benchmark --suite quick --duration 45 --warmup 10
 All ordinary CLI options override suite defaults **and matrix fields**; duplicate
 configurations after override are deduplicated. A definition has `defaults`, a
 `matrix` of nonempty arrays, and `order_seed`. For example add
-`"oltp_clients": [1,2]` to its matrix; keep `olap_clients:1`. For multiple weight
+`"oltp_clients": [1,2]` to its matrix. Validate any increased concurrency on the measurement host. For multiple weight
 mixes, use an array of five/22-element arrays. Unknown parameters and invalid
 weights fail before loading. Execution order is a seeded shuffle of cases within
 each repetition, fully recorded in `plan-*.json`. Experiments execute sequentially.
@@ -292,8 +338,7 @@ Expected NewOrder invalid-item user aborts are separate from terminal SQL errors
 Full-run histograms include warmup/drain, so they must not be used as measured
 success/second. Raw CSV includes each measured final Transaction Status.
 
-Query latency is elapsed time of the real procedure including result consumption,
-and Q15's view lifecycle. Warmup query counts are not mixed into measured query
+Query latency is elapsed time of the real procedure including result consumption. Warmup query counts are not mixed into measured query
 latencies. No claim is made that every query executes once in a random short run.
 For a single-query study set exactly one query weight to100 and the others to0.
 
@@ -372,15 +417,17 @@ with a performance measurement.
 - **No measured OLAP requests:** a slow query may span the short quick window;
   increase duration on the destination machine and check query coverage. It is
   not a zero-millisecond query or missing raw data filled with0.
-- **Q15 concurrency:** keep one analytic client. More are rejected before load.
-- **Incomplete snapshot:** inspect its logs; choose a new data root to retry,
-  preserving the failed directory. Hash mismatch and nonempty sidecars stop safely.
-- **Lock left after kill:** inspect `docker compose ps -a` and other benchmark
-  processes before manually recovering the lock. Never remove an active lock.
+- **Q15 concurrency:** embedded analytical queries use statement-scoped Q15. Check coverage
+  and contention at your configured client count.
+- **Incomplete snapshot:** inspect its attempt directory. Resume can create a new attempt
+  while preserving failed data. Hash mismatch and nonempty sidecars reject published snapshots.
+- **Interrupted run:** the managed Linux campaign lock is released when the process exits.
+  The legacy direct runner's `.runner-lock` file can survive a hard kill. Check
+  `docker compose ps -a` before recovering a stale legacy lock.
 - **OOM/disk full:** failures retain logs; allocate an equal adequate budget for
   both engines. Repeated run databases and per-query raw results use real space.
 - **Numeric differences after transactions:** initial declared-scale inputs match,
-  Delivery's float loss is fixed, but other upstream procedures still use float
+  Delivery and embedded Payment avoid float balance updates, while other upstream procedures still use float
   parameters and SQLite affinity versus DuckDB fixed decimals can differ slightly.
   Do not claim exact post-workload money identity or certification. Likewise,
   snapshot timestamps are reproducible; live transaction timestamps and concurrent

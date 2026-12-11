@@ -19,7 +19,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual({(c['engine'],c['workload']) for c,_ in a},{(e,w) for e in ('sqlite','duckdb') for w in ('oltp','olap','mixed')})
 
     def test_invalid_inputs(self):
-        for field,value in [('scale',0),('duration',-1),('warmup',-1),('seed',-1),('retry_attempts',0),('olap_clients',2),('rate','nan'),('tpcc_weights','1,2')]:
+        for field,value in [('scale',0),('duration',-1),('warmup',-1),('seed',-1),('retry_attempts',0),('olap_clients',0),('rate','nan'),('tpcc_weights','1,2')]:
             with self.subTest(field=field), self.assertRaises((ValueError,TypeError)):
                 run.validate(dict(run.DEFAULTS,**{field:value}))
 
@@ -33,6 +33,53 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(root.findtext('retries'),'1')
             self.assertEqual(root.find("works/work/rate[@bench='tpcc']").text,'disabled')
             self.assertEqual(root.find("terminals[@bench='tpcc']").text,'3')
+
+    def test_campaign_routing_and_standalone_tpch(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            templates = Path(__file__).parents[1]/"config/sqlite"
+            config = run.validate(dict(run.DEFAULTS, engine="duckdb-sqlite", olap_clients=2,
+                                       oltp_rate="20", olap_rate="3"))
+            run.make_config(config,path/"database.db",path/"dual.xml",templates/"chbenchmark_mixed.xml")
+            root = ET.parse(path/"dual.xml").getroot()
+            self.assertEqual(root.findtext("type"), "DUCKDB")
+            self.assertIn("sqlite:rw:", root.findtext("url"))
+            self.assertTrue(root.findtext("url[@bench='chbenchmark']").startswith("jdbc:duckdb:sqlite:ro:"))
+            self.assertEqual(root.findtext("works/work/rate[@bench='tpcc']"), "20")
+            self.assertEqual(root.findtext("works/work/rate[@bench='chbenchmark']"), "3")
+            self.assertIsNone(run.unsupported(config))
+            self.assertIn("SIGBUS",run.unsupported(dict(config, engine="dual")))
+            self.assertIn("requires",run.unsupported(dict(config, engine="dual", benchmark="tpcc")))
+            config = run.validate(dict(run.DEFAULTS, engine="duckdb-sqlite", benchmark="tpch", scale=.01))
+            run.make_config(config,path/"database.db",path/"tpch.xml",templates/"sample_tpch_config.xml")
+            root = ET.parse(path/"tpch.xml").getroot()
+            self.assertEqual(config["workload"],"olap")
+            self.assertEqual(root.findtext("scalefactor"),"0.01")
+            self.assertEqual(len(root.findall("transactiontypes/transactiontype")),22)
+            self.assertIsNone(root.find("works/work/serial"))
+            complete = run.validate(dict(config, tpch_complete=True, duration=60, warmup=15))
+            for sweep in (False, True):
+                run.make_config(complete,path/"database.db",path/"tpch.xml",
+                                templates/"sample_tpch_config.xml",full_sweep=sweep)
+                root = ET.parse(path/"tpch.xml").getroot()
+                self.assertEqual(root.findtext("works/work/serial"),"true")
+                self.assertEqual(root.findtext("works/work/time"),None if sweep else "60")
+                self.assertEqual(root.findtext("works/work/warmup"),None if sweep else "15")
+
+
+    def test_query_result_validation(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            reference, candidate = root/"reference", root/"candidate"
+            reference.mkdir()
+            candidate.mkdir()
+            for query in run.QUERIES:
+                run.write_json(reference/f"{query}.json", [[None, "1996", {"number":"12.34"}]])
+                run.write_json(candidate/f"{query}.json", [[None, {"number":"1996"}, {"number":"12.34000001"}]])
+            run.compare_queries(reference, candidate, root/"report.json")
+            run.write_json(candidate/"Q15.json", [[None, {"number":"1996"}, {"number":"13.34"}]])
+            with self.assertRaisesRegex(RuntimeError, "Q15"):
+                run.compare_queries(reference, candidate, root/"report.json")
 
     def test_restore_safety_and_independence(self):
         with tempfile.TemporaryDirectory() as name:
@@ -63,6 +110,13 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(rows[0]['status'],'FAIL')
             self.assertEqual(rows[0]['error'],'explicit test fixture failure')
             self.assertNotIn('oltp_goodput_operations_s',rows[0])
+            self.assertEqual(rows[0]["timed_out"],"False")
+            (case/"logs").mkdir()
+            run.write_json(case/"logs/execute.process.json",{"timed_out":True})
+            run.consolidate(root)
+            with (root/"experiments.csv").open() as f:
+                self.assertEqual(next(csv.DictReader(f))["timed_out"],"True")
+
 
     def test_suite_custom_dimensions(self):
         with tempfile.TemporaryDirectory() as name:
@@ -97,6 +151,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result['groups']['olap']['goodput_operations_s'],.5)
             self.assertEqual(result['full_run']['success'],100)
             self.assertEqual(result['status'],'PARTIAL')
+            self.assertEqual(result['missing_queries'],run.QUERIES[1:])
             self.assertIsNone(result['resources']['sampled_rss_peak_bytes'])
 
     def test_linux_proc_field_positions(self):
@@ -106,6 +161,42 @@ class RunnerTests(unittest.TestCase):
         text='123 (java worker) '+ ' '.join(fields)
         with patch.object(Path,'read_text',return_value=text), patch.object(run.os,'sysconf',create=True,side_effect=lambda key:100 if key=='SC_CLK_TCK' else 4096):
             self.assertEqual(run.proc_sample(123),(1.5,81920))
+
+    def test_resume_reuses_matching_pass_and_retries_partial(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            campaigns = root/"campaigns"
+            directory = campaigns/"smoke"
+            output = directory/"results"
+            output.mkdir(parents=True)
+            run.write_json(campaigns/"latest.json", {"campaign_id":"smoke"})
+            config = run.validate(dict(run.DEFAULTS, benchmark="tpcc", repetitions=2))
+            env = {"jar_sha256":"same"}
+            env_key = run.fingerprint(run.stable_environment(env))[:16]
+            entries = [dict(index=i, configuration=config, repetition=i) for i in (1,2)]
+            run.write_json(directory/"manifest.json",
+                           dict(campaign_id="smoke", environment=env, cases=entries, invocations=[]))
+            for i,status in ((1,"PASS"),(2,"PARTIAL")):
+                folder = output/f"old-{i}"
+                (folder/"raw").mkdir(parents=True)
+                for file in ("configuration.xml","integrity-after.json","raw/result.raw.csv"):
+                    (folder/file).touch()
+                run.write_json(folder/"metadata.json",
+                               dict(configuration=config,repetition=i,suite_id="smoke",
+                                    status=status,case_index=i,environment_key=env_key))
+                run.write_json(folder/"summary.json",
+                               dict(measured_seconds=1,execute_wall_seconds=1,sqlite_busy_log_occurrences=0,
+                                    resources={},groups={},full_run={},operations=[]))
+            args = run.parser().parse_args(["--campaign-root",str(campaigns),"--resume"])
+            def retry(runtime, config, repetition, data, output, env, suite_id, **kwargs):
+                kwargs["context"].setdefault("attempts", {})[kwargs["case_index"]] = "retried"
+                return "PASS"
+            with patch.object(run,"preflight",return_value={}), patch.object(run,"experiment",side_effect=retry) as attempt:
+                self.assertEqual(run.campaign(None,args,root,[],env),0)
+            self.assertEqual(attempt.call_count,1)
+            self.assertEqual(attempt.call_args.kwargs["case_index"],2)
+            with self.assertRaisesRegex(RuntimeError, "matching image"):
+                run.campaign(None,args,root,[],{"jar_sha256":"different"})
 
     def test_analysis_variability_requires_repetitions(self):
         self.assertEqual(analysis.summarize([2]),(2,None,1))

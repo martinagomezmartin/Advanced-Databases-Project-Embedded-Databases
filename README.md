@@ -1,5 +1,11 @@
 # Advanced-Databases-Project-Embedded-Databases
 
+## Embedded database experiments
+
+From the repository root, `./run.sh check` validates the enabled configurations,
+`./run.sh quick` runs the smoke suite, and `./run.sh` runs the configured campaign.
+See the [benchmark guide](benchbase/BENCHMARK_GUIDE.md) for settings, resume, and plots.
+
 ## CH-benCHmark quick start (SQLite and DuckDB)
 
 The automated BenchBase environment is in `benchbase/`, separate from the older

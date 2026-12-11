@@ -28,8 +28,12 @@ public abstract class GenericQuery extends Procedure {
 
   protected abstract SQLStmt get_query();
 
+  public PreparedStatement prepareQuery(Connection conn) throws SQLException {
+    return getPreparedStatement(conn, get_query());
+  }
+
   public void run(Connection conn) throws SQLException {
-    try (PreparedStatement stmt = this.getPreparedStatement(conn, get_query());
+    try (PreparedStatement stmt = prepareQuery(conn);
         ResultSet rs = stmt.executeQuery()) {
       while (rs.next()) {
         // do nothing
