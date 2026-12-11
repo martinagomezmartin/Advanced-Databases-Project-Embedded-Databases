@@ -2,39 +2,44 @@
 
 ## Embedded database experiments
 
-From the repository root, `./run.sh check` validates the enabled configurations,
-`./run.sh quick` runs the smoke suite, and `./run.sh` runs the configured campaign.
-See the [benchmark guide](benchbase/BENCHMARK_GUIDE.md) for settings, resume, and plots.
+The campaign runs through BenchBase in `benchbase/`. From the repository root,
+use the branch that contains `run.sh` (`integrate-benchbase-duckdb` until it is
+merged into `main`). Start Docker and make sure Docker Compose v2 and Python 3
+are available. The Docker images provide Java and Maven.
 
-## CH-benCHmark quick start (SQLite and DuckDB)
-
-The automated BenchBase environment is in `benchbase/`, separate from the older
-Python environment below. Requires Docker with Compose v2; host Java/Maven are unnecessary.
-
-BenchBase is included as regular source files; no submodule initialization or
-separate BenchBase clone is needed. See [upstream provenance](benchbase/UPSTREAM.md)
-for the original commit, license and modifications. Until the integration branch
-is merged into `main`, clone it explicitly:
+### Start a campaign
 
 ```sh
-git clone --branch integrate-benchbase-duckdb https://github.com/martinagomezmartin/Advanced-Databases-Project-Embedded-Databases.git
-cd Advanced-Databases-Project-Embedded-Databases
+./run.sh dry-run   # Show the plan without starting experiments
+./run.sh check     # Validate the setup without timed trials
+./run.sh standard  # Start a new campaign, equivalent to ./run.sh
 ```
+
+The standard campaign includes 495 trials and over 10 hours of warm-up and
+measurement, plus preparation, validation and analysis. Keep the computer awake
+while it runs. Use `./run.sh quick` for a short smoke test.
+
+### Resume after shutting down or restarting
+
+Start Docker, open a terminal in the same repository and run:
 
 ```sh
-cd benchbase
-export SOURCE_REVISION="$(git rev-parse HEAD)"
-docker compose build benchmark analysis
-docker compose run --rm benchmark --check
-docker compose run --rm benchmark --suite quick
-docker compose run --rm analysis
+./run.sh resume
 ```
 
-See [BENCHMARK_GUIDE.md](benchbase/BENCHMARK_GUIDE.md) for individual experiments,
-standard suites, settings, persistent results, CSVs and report plots. Definitive
-measurements belong on the destination machine, preferably native Linux Docker.
+Resume keeps matching completed trials and retries pending or interrupted ones.
+Keep the same output directory, Docker image and resource limits. If you set a
+custom `OUTPUT_DIR` at launch, use the same value when resuming. Use `standard`
+when you want a new campaign.
 
-## Reproducible benchmark environment
+By default, manifests, raw logs, consolidated CSVs and plots are saved under
+`benchmark-data/campaigns/` on the host. This directory is excluded from Git.
+Run `./run.sh analysis` to regenerate the CSVs and plots for the latest campaign.
+
+See the [benchmark guide](benchbase/BENCHMARK_GUIDE.md) for settings, storage
+requirements and result interpretation.
+
+## Python environment and CSV generator
 
 Docker Compose is the recommended setup: it pins the DuckDB and SQLite Python
 libraries and keeps their database files and benchmark data in a persistent
@@ -98,10 +103,20 @@ python scripts/check_environment.py
 
 ## Experiments
 
-### Experiment A — Analytical workloads
+The default `./run.sh standard` campaign compares native SQLite, native DuckDB,
+and DuckDB querying SQLite storage through its SQLite extension. Each row below
+runs on all three configurations with three repetitions per combination.
 
-Expected DuckDB advantage (Oliver - Samira). Use TPC-H queries.
+| Benchmark | Mode | Data scale | OLTP clients | OLAP clients | Trials |
+| --- | --- | --- | --- | --- | ---: |
+| TPC-C | OLTP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 144 |
+| TPC-H | OLAP | SF 0.01, 0.1, 1 | — | 1 | 27 |
+| CH-benCHmark | OLTP only | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 144 |
+| CH-benCHmark | OLAP only | 1, 2, 4, 8 warehouses | — | 1 | 36 |
+| CH-benCHmark | Mixed OLTP/OLAP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | 1 | 144 |
+| **Total** | | | | | **495** |
 
-### Experiment B — Transactional workloads
-
-Expected SQLite advantage (Sofía - Martina).
+Each trial uses 2 CPUs, 4 GiB RAM, seed 42, a 15-second warm-up, and a
+60-second measurement window. TPC-H also records a separate complete sweep of
+Q1–Q22. See the [benchmark guide](benchbase/BENCHMARK_GUIDE.md) for the
+measurement protocol.
