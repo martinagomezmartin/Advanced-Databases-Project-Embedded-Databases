@@ -47,7 +47,7 @@ CH Q21 compares each line to the maximum delivery date of its order, retaining t
 - All cases share the configured container limits and JVM heap. SQLite-backed snapshots use WAL journaling. SQLite JDBC uses FULL synchronous, foreign keys, case-sensitive ASCII LIKE, and a 3000 ms busy timeout. DuckDB's native checkpoint, cache, threading and isolation behavior and the SQLite extension's storage behavior are part of the configurations being compared. WAL lets read-only attachments open the same file during a native SQLite commit. Snapshots are closed and checked for nonempty WAL or journal files before copying. Snapshot copying and validation warm host caches. The protocol checks normal-close persistence.
 - A short case may have no successful analytical operation inside the measurement window, or a busy/conflict error during overlap. It remains `PARTIAL` and is eligible for retry. The full campaign needs validation on the measurement host at the selected scales and concurrency.
 
-Results persist under `OUTPUT_DIR/campaigns/<campaign-id>/`. The manifest records ordered cases, configuration, environment, statuses, and attempts. Attempts retain available XML, raw outputs, logs and integrity reports. Embedded trials retain database copies. PostgreSQL clones are disposable. Snapshot and preflight evidence remain under the same output root. Four consolidated CSVs appear under `results/`, with PNG/SVG plots, statistics and inclusion records under `plots/`. Failed, partial, unsupported, interrupted, and superseded attempts remain visible in the CSVs. A newer measured attempt replaces the prior attempt for plotting that case. Exit status 2 means at least one requested case could not complete successfully.
+Results persist under `OUTPUT_DIR/campaigns/<campaign-id>/`. The manifest records ordered cases, configuration, environment, statuses, and attempts. Attempts retain available XML, raw outputs, logs and integrity reports. Embedded trials retain database copies. PostgreSQL clones are disposable. Snapshot and preflight evidence remain under the same output root. Five consolidated CSVs appear under `results/`, with PNG/SVG plots, statistics and inclusion records under `plots/`. Failed, partial, unsupported, interrupted, and superseded attempts remain visible in the CSVs. A newer measured attempt replaces the prior attempt for plotting that case. Exit status 2 means at least one requested case could not complete successfully.
 
 ### Four-configuration experimental protocol
 
@@ -75,6 +75,78 @@ smallest scales and one client per active workload, giving 20 cases each.
 Quick uses 1 s warm-up and 3 s measurement. These cases test execution and
 coverage and should be excluded from standard performance estimates.
 
+#### TPC-H physical design
+
+For managed TPC-H runs, all configurations use BenchBase's generic DDL.
+The standalone PostgreSQL profile retains its original DDL. The original
+PostgreSQL-specific file was present at source integration (62f66d8).
+The four generic indexes were added in 683b3da for correlated subqueries.
+The managed import now requests that same generic resource explicitly.
+Use a fresh campaign and rebuilt image. Do not pool TPC-H observations
+from before and after the change.
+
+| Configuration | Previous PK / FK / explicit / PK-backed indexes | Current PK / FK / explicit / PK-backed indexes |
+|---|---|---|
+| SQLite | 0 / 0 / 4 / 0 | 0 / 0 / 4 / 0 |
+| DuckDB | 0 / 0 / 4 / 0 | 0 / 0 / 4 / 0 |
+| DuckDB over SQLite | 0 / 0 / 4 / 0 | 0 / 0 / 4 / 0 |
+| PostgreSQL | 8 / 8 / 23 / 8 | 0 / 0 / 4 / 0 |
+
+PostgreSQL's former 23 explicit indexes included seven unique indexes
+duplicating primary-key order, a reverse unique PartSupp index, and extra
+join and date indexes. Its foreign keys did not automatically index the
+referencing columns. Counts refer to user tables and exclude internal
+structures. The four common nonunique indexes cover LineItem(order),
+LineItem(part, supplier), Orders(customer) and PartSupp(part).
+The integrity reports retain catalog definitions and verify the four names.
+The attachment uses the SQLite file's indexes. Its execution plan may
+use different access paths. Engine-specific compression, index structures,
+statistics, optimizer choices and PostgreSQL ANALYZE remain in effect.
+
+This policy applies only to prepared, read-only TPC-H data. Keep NOT NULL
+on logical keys and validate all eight key sets for duplicates and all
+eight relationships for orphans before and after execution. Compare the
+typed SHA-256 after conversion and compare Q1–Q22 with SQLite on sampled
+parameters. This verifies the data in use but does not enforce PK/FK
+constraints on arbitrary future writes. TPC-C and CH schemas are unchanged.
+
+#### Measured outcomes and CH comparisons
+
+For each active component, divide each outcome count by all terminal
+operations in the actual measurement window and multiply by 100.
+The denominator includes unknown outcomes. Success, expected user abort
+(OLTP only), terminal error, concurrency error, SQL timeout and other error
+rates are in percent. The last three subdivide terminal errors. An empty
+denominator gives a blank rate. An active window with zero successes has
+zero goodput and zero analytical coverage where applicable. Successful
+latency stays blank without a success. The same rate definitions apply to
+individual procedure rows. Timed coverage equals 100 times the number of
+distinct successful query types divided by 22. TPC-H sweep completion
+and coverage are separate from timed outcomes.
+
+The outcome heatmaps report unweighted means of available trial percentages,
+with sample SD and valid repetition count in statistics.csv. T and A denote
+active transactional and analytical clients. Grey cells lack observations.
+The CH goodput and latency heatmaps use interference.csv, one row per mixed
+condition and component or query. Missing ratios retain the underlying
+means and valid repetition counts. All plots use non-superseded measured
+PASS and PARTIAL attempts. Review retries and partial statuses for bias.
+
+Match CH by campaign, engine, environment, protocol, logical digest, scale,
+configured warm-up and measurement duration, seed, rates, weights, retry
+policy and relevant client count. The OLAP-only baseline can serve multiple
+transactional concurrency levels. Actual elapsed seconds may differ slightly.
+Each repetition uses its own observed duration for successful operations/s.
+Average valid repetitions independently for each side, including zero
+goodput. For both components compute 100 × (1 − mixed mean / isolated mean).
+For each query average successful latency within each repetition, then take
+the arithmetic mean of those means in milliseconds. Inflation equals
+100 × (mixed mean / isolated mean − 1). Require at least one successful
+observation on each side for latency and a positive isolated denominator
+for every ratio. Positive percentages indicate degradation and negative
+percentages indicate improvement. Sparse matches are exploratory. Use the
+reported counts alongside query coverage. No paired-trial inference is implied.
+
 #### Server and dataset lifecycle
 
 The pinned PostgreSQL 16.10 image supplies the server and command-line tools.
@@ -85,7 +157,7 @@ Never publish its port or use this configuration for a shared service.
 `pg_ctl -w`, `pg_isready`, SQL and a JDBC probe verify startup. The server
 stops between PostgreSQL cases so embedded trials have no idle server.
 
-PostgreSQL uses BenchBase's PostgreSQL DDL and JDBC dialect. Fixed-width
+PostgreSQL uses its JDBC dialect and the PostgreSQL DDL for TPC-C and CH. Managed TPC-H uses the shared generic DDL. Fixed-width
 character columns become equal-length varchar columns before loading to
 preserve unpadded canonical strings. The loader imports canonical SQLite
 rows using the same typed conversion as DuckDB. Batch rewriting applies only
@@ -422,6 +494,7 @@ procedure attempts, not the number of SQL statements inside each operation.
     transactions.csv
     queries.csv
     resources.csv
+    interference.csv
   plots/<unique-id>/          # PNG, SVG, statistics.csv, inclusions.csv
 ```
 
@@ -578,12 +651,40 @@ The probe reports idle and loaded power and the smallest positive increment
 observed at 20 ms polling. That increment is an upper bound on the counter's
 quantization, since energy accumulates between reads.
 
-Set `BENCHMARK_GRID_GCO2E_KWH` and `BENCHMARK_GRID_SOURCE` to include estimated
-operational emissions. Use a grid electricity factor in gCO₂e/kWh for the
-location and period of the campaign, and record its publisher, region and
-period in the source field. Package energy in kWh is multiplied by this
-factor. With the factor unset, estimated emissions cells are blank. Use the
-same energy settings and output directory for resume.
+For optional emissions estimates supply all four environment variables
+before starting the EMI-enabled run. There is no default factor.
+
+| Variable | Required content |
+|---|---|
+| `BENCHMARK_GRID_GCO2E_KWH` | Verified nonnegative numeric factor in gCO2e/kWh |
+| `BENCHMARK_GRID_SOURCE` | Publisher, dataset URL, field, averaging method and retrieval date |
+| `BENCHMARK_GRID_REGION` | Geographic boundary, e.g. Belgium (BE) for Brussels |
+| `BENCHMARK_GRID_PERIOD` | Exact reference dates and timezone |
+
+For Brussels, prefer the consumption field in [Elia ODS192](https://opendata.elia.be/explore/dataset/ods192/).
+This hourly series accounts for imports and exports. For a common historical
+factor, choose and archive a complete representative period in advance,
+check missing intervals, and document how the average was computed.
+An average weighted by electricity consumed differs from a time average.
+The [EEA annual generation indicator](https://www.eea.europa.eu/en/analysis/indicators/greenhouse-gas-emission-intensity-of-1-1794221895/greenhouse-gas-emission-intensity-1/)
+is a production-based alternative with a different geographical accounting
+boundary. Do not mix the two definitions.
+
+The current estimator applies one documented factor throughout a campaign.
+A time-specific analysis would instead align UTC energy intervals with the
+corresponding Belgian hours, split boundary-crossing intervals and sum
+energy × intensity / 3,600,000. That analysis is outside the current runner.
+A constant factor keeps the emissions ranking proportional to energy while
+hourly factors also depend on the execution schedule.
+
+The estimate in gCO2e equals measured CPU-package joules / 3,600,000 times
+the factor. It covers the monitored package including background activity.
+It excludes unmonitored electricity use and embodied emissions. Missing
+energy or intensity leaves emissions blank. The collector rejects incomplete
+metadata with a supplied factor and explicitly labelled fixtures. Rebuilding
+CSVs suppresses emissions from legacy records without the required metadata.
+The operator must verify the source and value independently. Preserve the
+same settings and output directory for resume.
 
 One Windows process samples the CPU package's cumulative EMI counter at
 approximately 1 Hz. Session logs are under `benchmark-data/energy/`. Each

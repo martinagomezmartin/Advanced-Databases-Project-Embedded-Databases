@@ -94,6 +94,17 @@ public final class PortableData {
           .put("driverVersion",c.getMetaData().getDriverVersion()).put("initial",initial);
       if (benchmark.equals("tpch")) {
         inspectTPCH(c, scale, result);
+        String catalog = switch (engine) {
+          case "postgres" -> "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public'";
+          case "sqlite" -> "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name NOT LIKE 'sqlite_%'";
+          default -> "SELECT index_name, sql FROM duckdb_indexes() WHERE schema_name='main'";
+        };
+        JSONArray indexes = rows(c, catalog + " ORDER BY 1");
+        List<String> names = new ArrayList<>();
+        for (int i=0; i<indexes.length(); i++) names.add(indexes.getJSONArray(i).getString(0));
+        check(names.equals(List.of("lineitem_orderkey_idx", "lineitem_partsupp_idx",
+            "orders_custkey_idx", "partsupp_partkey_idx")), "Unexpected TPC-H indexes: " + indexes);
+        result.put("indexes", indexes);
       } else {
         inspectOrders(c, (int) scale, initial, benchmark, result);
       }
@@ -215,7 +226,11 @@ public final class PortableData {
     }
   }
   static void postgres(String sqlite,String duck,String url,double scale,String file,String benchmark)throws Exception {
-    if(benchmark.equals("tpch")) new TPCHBenchmark(config("postgres",url,scale,"tpch")).createDatabase();
+    // Managed read-only TPC-H uses the same four indexes and audited keys as SQLite and DuckDB.
+    if(benchmark.equals("tpch")) {
+      TPCHBenchmark tpch = new TPCHBenchmark(config("postgres",url,scale,"tpch"));
+      tpch.runScript(tpch.getDatabaseDDLPath(null));
+    }
     else {
       new TPCCBenchmark(config("postgres",url,scale,"tpcc")).createDatabase();
       if(benchmark.equals("ch")) new CHBenCHmark(config("postgres",url,scale,"chbenchmark")).createDatabase();

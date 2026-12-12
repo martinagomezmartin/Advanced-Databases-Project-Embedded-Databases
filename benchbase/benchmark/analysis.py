@@ -2,10 +2,13 @@
 import argparse
 import csv
 import datetime as dt
+import itertools
 import math
 from pathlib import Path
 import statistics
 import uuid
+
+import energy
 
 def engine_label(engine):
     return "PostgreSQL (baseline)" if engine == "postgres" else engine
@@ -22,6 +25,89 @@ def number(row, field):
 
 def summarize(values):
     return (statistics.mean(values), statistics.stdev(values) if len(values)>1 else None,len(values))
+
+def metric_maps(plt, source, output, valid, statistics_rows):
+    """Show zeros explicitly and leave unavailable comparisons grey."""
+    import numpy as np
+
+    def draw(name, title, columns, rows, signed=False):
+        if not rows:
+            return
+        labels = sorted(rows)
+        data = np.array([[rows[key].get(column) for column in columns] for key in labels], dtype=float)
+        if not np.isfinite(data).any():
+            return
+        width = max(8, len(columns)*.74)
+        fig, ax = plt.subplots(figsize=(width+5, max(3, len(labels)*.28+2)))
+        cmap = plt.get_cmap("RdBu_r" if signed else "Blues").copy()
+        cmap.set_bad("#eeeeee")
+        limit = max(1, np.nanmax(abs(data))) if signed else 100
+        im = ax.imshow(data, aspect="auto", cmap=cmap, vmin=-limit if signed else 0, vmax=limit)
+        ax.set_xticks(range(len(columns)), columns)
+        ax.xaxis.tick_top()
+        ax.set_yticks(range(len(labels)), labels, fontsize=8)
+        for (i,j), v in np.ndenumerate(data):
+            if np.isfinite(v):
+                text = "<0.01" if 0 < v < .01 else ">99.99" if 99.99 < v < 100 else f"{v:.2f}"
+                ax.text(j,i,text if not signed else f"{v:.3g}",ha="center",va="center",fontsize=8,
+                        color="white" if abs(v) > .58*limit else "black")
+        ax.set_title(title+" (%)   •   grey = unavailable", pad=15)
+        fig.colorbar(im,ax=ax,shrink=.75,label="%")
+        fig.tight_layout()
+        for ext in ("png","svg"):
+            fig.savefig(output/(name+"."+ext), dpi=160)
+        plt.close(fig)
+
+    outcomes = {"Success":"success_rate_pct", "Abort":"expected_abort_rate_pct",
+                "Error":"terminal_error_rate_pct", "Conflict":"concurrency_error_rate_pct",
+                "Timeout":"sql_timeout_rate_pct", "Other":"other_error_rate_pct",
+                "Coverage":"coverage_pct", "Sweep":"tpch_sweep_coverage_pct"}
+    def key(r):
+        return r["benchmark"], r["workload"], r["engine"], r["configuration_key"], r["environment_key"]
+    tables = {}
+    for (benchmark,mode,engine,_,_), group in itertools.groupby(sorted(valid,key=key),key):
+        group = list(group)
+        r = group[0]
+        for kind in ("oltp","olap"):
+            if mode not in (kind,"mixed"):
+                continue
+            category = f"{benchmark}-{mode}" + (f"-{kind}" if mode == "mixed" else "")
+            label = condition_label(r)
+            cells = tables.setdefault(category, {}).setdefault(label, {})
+            for column, metric in outcomes.items():
+                field = metric if column=="Sweep" else kind+"_"+metric
+                values = [number(x,field) for x in group]
+                values = [v for v in values if v is not None]
+                if values:
+                    mean, sd, n = summarize(values)
+                    cells[column] = mean
+                    statistics_rows.append(dict(plot="outcomes-"+category, group=label, engine=engine,
+                                                metric=field, mean=mean, sd=sd, valid_repetitions=n, unit="%"))
+    for category, rows in tables.items():
+        columns = [c for c in outcomes if any(c in row for row in rows.values())]
+        if columns:
+            title = category.upper()+" outcomes" + (" and query coverage" if "Coverage" in columns else "")
+            draw("outcomes-"+category, title, columns, rows)
+
+    if (source/"interference.csv").exists():
+        rates, latencies = {}, {}
+        for row in read(source/"interference.csv"):
+            label = condition_label(row)
+            if row["query"]:
+                latencies.setdefault(label,{})[row["query"]] = number(row,"latency_inflation_pct")
+            else:
+                rates.setdefault(label,{})[row["component"].upper()] = number(row,"interference_pct")
+        draw("ch-interference","CH goodput loss in mixed execution",["OLTP","OLAP"],rates,True)
+        draw("ch-query-inflation","CH query latency inflation in mixed execution",
+             [f"Q{i}" for i in range(1,23)],latencies,True)
+
+
+def condition_label(row):
+    t = 0 if row.get("workload") == "olap" else row["oltp_clients"]
+    a = 0 if row.get("workload") == "oltp" else row["olap_clients"]
+    return (f"s{row['scale']} T{t}/A{a}  "
+            f"{engine_label(row['engine'])}  {row['configuration_key'][:5]}/{row['environment_key'][:4]}")
+
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -115,8 +201,9 @@ def main(argv=None):
         ("estimated_gco2e", "Estimated CPU package operational emissions", "gCO₂e", "package-estimated-emissions"),
         ("sweep_energy_j", "CPU package energy for the full TPC-H sweep process", "J", "tpch-sweep-energy"),
     ):
-        if any(number(row, field) is not None for row in valid):
-            bars(valid, field, title, unit, filename)
+        rows = [r for r in valid if field != "estimated_gco2e" or energy.has_grid_metadata(r)]
+        if any(number(row, field) is not None for row in rows):
+            bars(rows, field, title, unit, filename)
     query_rows=[r for r in read(args.input/"queries.csv") if r["experiment_id"] in allowed and r["workload"] in ("olap","mixed")]
     # One plot per exact condition; engines share the condition key, sizes don't.
     conditions=sorted({(r["configuration_key"],r["environment_key"]) for r in query_rows})
@@ -166,6 +253,7 @@ def main(argv=None):
         fig.tight_layout()
         for ext in ("png","svg"):fig.savefig(output/("olap-scale-"+comparison+"-"+env[:4]+"."+ext),dpi=160)
         plt.close(fig)
+    metric_maps(plt, args.input, output, valid, statistics_rows)
     with (output/"statistics.csv").open("w",newline="",encoding="utf-8") as f:
         for row in statistics_rows:
             row["engine_label"] = engine_label(row["engine"])
@@ -174,10 +262,10 @@ def main(argv=None):
     (output/"README.txt").write_text(
         f"Input experiments: {len(experiments)}; completed measurements included: {len(valid)}.\n"
         "PASS and PARTIAL measurements retained; failed, unsupported, interrupted and superseded attempts excluded with explicit reasons in inclusions.csv.\n"
-        "Each plotted value is a mean of available repetition-level metrics, error bars are sample SD, n is in statistics.csv.\n"
+        "CH interference and latency inflation are ratios of means in interference.csv. Other aggregated values use the mean of available repetition-level metrics, error bars are sample SD, n is in statistics.csv.\n"
         "With one repetition, SD is missing in statistics.csv and no error bar is drawn; it is not evidence of zero variability.\n"
         "No percentiles are pooled or calculated from aggregated percentiles. Missing latencies/resources are omitted, not zero.\n"
-        "Q1-Q22 are randomly sampled by BenchBase, not guaranteed to execute in a short run. Missing query bars mean unobserved, not fast.\n"
+        "CH queries are weighted and timed TPC-H cycles serially, not guaranteed to execute in a short run. Missing query bars mean unobserved, not fast.\n"
         "Disabled workloads are omitted from their throughput/query plots; active workloads with zero observed completions retain their measured zero goodput.\n"
         "Container metrics include server, JVM, runner and cache during execution including warmup/drain. Legacy plots use JVM CPU/RSS. Retry conflicts are full-run counts.\n"
         "SQLite BUSY is not a framework retry in the pinned driver; the separate log plot prevents interpreting retry-count zero as no contention.\n"

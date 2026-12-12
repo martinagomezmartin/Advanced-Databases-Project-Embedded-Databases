@@ -207,7 +207,7 @@ if [[ -n ${BENCHMARK_EMI_PYTHON:-} && "$command" != check ]]; then
     exit 2
   fi
   export BENCHMARK_EMI_SAMPLES="/benchmark-data/energy/${emi_file##*/}"
-  runner+=(-e BENCHMARK_EMI_SAMPLES -e BENCHMARK_EMI_CLOCK_OFFSET_NS -e BENCHMARK_EMI_CLOCK_BOUND_NS -e BENCHMARK_GRID_GCO2E_KWH -e BENCHMARK_GRID_SOURCE)
+  runner+=(-e BENCHMARK_EMI_SAMPLES -e BENCHMARK_EMI_CLOCK_OFFSET_NS -e BENCHMARK_EMI_CLOCK_BOUND_NS -e BENCHMARK_GRID_GCO2E_KWH -e BENCHMARK_GRID_SOURCE -e BENCHMARK_GRID_REGION -e BENCHMARK_GRID_PERIOD)
 fi
 latest="$OUTPUT_DIR/campaigns/latest.json"
 previous=$(cat "$latest" 2>/dev/null || true)

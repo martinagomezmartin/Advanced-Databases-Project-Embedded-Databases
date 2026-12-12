@@ -603,7 +603,103 @@ def write_csv(path, rows, fields=None):
         writer.writerows(rows)
     temporary.replace(path)
 
+RATE_COUNTS = {
+    "success_rate_pct": "successful_operations",
+    "expected_abort_rate_pct": "expected_user_aborts",
+    "terminal_error_rate_pct": "terminal_errors",
+    "concurrency_error_rate_pct": "concurrency_errors",
+    "sql_timeout_rate_pct": "timeouts",
+    "other_error_rate_pct": "other_errors",
+}
+
+
+def rates(group, kind):
+    total = group["measured_operations"]
+    return {field: 100 * group[count] / total if total and group.get(count) is not None else None
+            for field, count in RATE_COUNTS.items()
+            if kind == "oltp" or count != "expected_user_aborts"}
+
+
+def add_outcomes(row, summary):
+    for kind, group in summary["groups"].items():
+        if row["workload"] in (kind, "mixed"):
+            row.update({kind+"_"+k: v for k,v in rates(group, kind).items()})
+    if row["workload"] in ("olap", "mixed"):
+        completed = sum(op["successful_operations"] > 0 for op in summary["operations"]
+                        if op["kind"] == "olap")
+        row.update(olap_distinct_queries=completed, olap_coverage_pct=100*completed/len(QUERIES))
+    sweep = summary.get("tpch_sweep_completed")
+    if sweep is not None:
+        row["tpch_sweep_coverage_pct"] = 100*sweep/len(QUERIES)
+
+
+MIXED_CONDITION = ["engine", "scale", "oltp_clients", "olap_clients", "duration_s",
+                   "warmup_s", "environment_key", "configuration_key"]
+INTERFERENCE_FIELDS = MIXED_CONDITION + ["component",
+                       "query", "unit", "isolated_n", "mixed_n", "isolated_mean", "mixed_mean",
+                       "interference_pct", "latency_inflation_pct"]
+
+
+def match_keys(meta, common):
+    """Match only known canonical inputs and ignore the inactive client placeholder."""
+    digest = meta.get("snapshot", {}).get("integrity", {}).get("logicalSha256")
+    if common["benchmark"] != "ch" or not digest or not common["environment_key"]:
+        return {}
+    keys = {}
+    for kind, opposite in (("oltp", "olap_clients"), ("olap", "oltp_clients")):
+        controls = {k:v for k,v in meta["configuration"].items()
+                    if k not in ("workload", opposite, "repetitions")}
+        keys[kind] = fingerprint([kind, controls, digest, common["data_protocol"],
+                                  common["environment_key"], meta.get("suite_id")])
+    return keys
+
+
+def interference(experiments, queries, matches):
+    """Match controls before averaging. A missing baseline stays visible as an empty ratio."""
+    by_trial = {}
+    for q in queries:
+        if q["successful_operations"] and q.get("mean_success_latency_ms") is not None:
+            by_trial.setdefault(q["experiment_id"], {})[q["name"]] = q["mean_success_latency_ms"]
+    groups = {}
+    mixed = {}
+    for row in experiments:
+        trial = row["experiment_id"]
+        if (trial not in matches or row["superseded"] or row["status"] not in ("PASS", "PARTIAL")
+                or not row.get("measured_seconds")):
+            continue
+        for kind, match in matches[trial].items():
+            if row["workload"] not in (kind, "mixed"):
+                continue
+            condition = row["configuration_key"] if row["workload"] == "mixed" else None
+            if condition:
+                mixed[match, condition] = (row, kind)
+            values = groups.setdefault((match, condition), {})
+            goodput = row.get(kind+"_goodput_operations_s")
+            if goodput is not None:
+                values.setdefault("", []).append(goodput)
+            if kind == "olap":
+                for name, latency_ms in by_trial.get(trial, {}).items():
+                    values.setdefault(name, []).append(latency_ms)
+    for (match, condition), (row, kind) in mixed.items():
+        isolated = groups.get((match, None), {})
+        concurrent = groups[match, condition]
+        for query in ([""] + QUERIES if kind == "olap" else [""]):
+            a, b = isolated.get(query, []), concurrent.get(query, [])
+            baseline = statistics.mean(a) if a else None
+            observed = statistics.mean(b) if b else None
+            result = {k: row[k] for k in MIXED_CONDITION}
+            result.update(component=kind, query=query, unit="ms" if query else ("queries/s" if kind=="olap" else "transactions/s"),
+                          isolated_n=len(a), mixed_n=len(b), isolated_mean=baseline, mixed_mean=observed)
+            if baseline is not None and baseline > 0 and observed is not None:
+                if query:
+                    result["latency_inflation_pct"] = 100*(observed/baseline-1)
+                else:
+                    result["interference_pct"] = 100*(1-observed/baseline)
+            yield result
+
+
 def consolidate(output):
+    matches = {}
     experiments, transactions, queries, resources = [],[],[],[]
     for metadata_file in sorted(Path(output).glob("*/metadata.json")):
         folder=metadata_file.parent
@@ -617,11 +713,13 @@ def consolidate(output):
                     data_protocol=meta.get("data_protocol") or meta.get("snapshot",{}).get("identity",{}).get("protocol"))
         common["engine_label"] = "PostgreSQL (baseline)" if common["engine"] == "postgres" else common["engine"]
         processes = [folder/"logs/execute.process.json", folder/"tpch-sweep/logs/execute.process.json"]
-        row=dict(common,energy_status="unavailable",energy_scope="cpu_package",error=meta.get("error"),superseded=False,
+        row=dict(common,energy_status="unavailable",energy_scope="cpu_package",estimated_gco2e=None,error=meta.get("error"),superseded=False,
                  timed_out=meta.get("timed_out", False) or any(
                      load_json(path).get("timed_out", False) for path in processes if path.is_file()))
         if (folder/"summary.json").exists():
             summary=load_json(folder/"summary.json")
+            add_outcomes(row, summary)
+            matches[folder.name] = match_keys(meta, common)
             row.update(measured_seconds=summary["measured_seconds"],execute_wall_seconds=summary["execute_wall_seconds"],
                        missing_queries=",".join(summary.get("missing_queries", [])),
                        tpch_sweep_completed=summary.get("tpch_sweep_completed"),
@@ -629,7 +727,7 @@ def consolidate(output):
             for kind,values in summary["groups"].items(): row.update({kind+"_"+k:v for k,v in values.items()})
             row.update({"full_run_"+k:v for k,v in summary["full_run"].items()})
             for op in summary["operations"]:
-                (transactions if op["kind"]=="oltp" else queries).append(dict(common,**op))
+                (transactions if op["kind"]=="oltp" else queries).append(dict(common, **op, **rates(op, op["kind"])))
         if (folder/"energy.json").exists():
             row.update(energy.csv_fields(load_json(folder/"energy.json"), "measurement"))
             joules = row.get("energy_j")
@@ -654,6 +752,7 @@ def consolidate(output):
     for row in experiments:
         best = latest_measured.get(row["case_index"])
         row["superseded"] = bool(best and best != row["experiment_id"])
+    write_csv(Path(output)/"interference.csv", interference(experiments, queries, matches), INTERFERENCE_FIELDS)
     for name,rows in [("experiments",experiments),("transactions",transactions),("queries",queries),("resources",resources)]:
         write_csv(Path(output)/(name+".csv"),rows,fields=None if rows else ["experiment_id","status"])
     return len(experiments)

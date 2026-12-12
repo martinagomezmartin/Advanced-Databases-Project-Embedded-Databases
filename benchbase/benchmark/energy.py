@@ -12,6 +12,20 @@ JOULES_PER_PWH = 3.6e-9
 MAX_GAP_NS = 2_500_000_000
 
 
+GRID_UNIT = "gCO2e/kWh"
+
+
+def has_grid_metadata(record):
+    # Reject historical validation fixtures even when reconsolidating archived trials.
+    fields = [record.get(k) or "" for k in ("grid_source", "grid_region", "grid_period")]
+    return (record.get("grid_unit") == GRID_UNIT and all(x.strip() for x in fields)
+            and not re.search(r"\b(synthetic|fixture|dummy|test|mock)\b", " ".join(fields), re.I))
+
+
+def emissions(joules, intensity):
+    return None if joules is None or intensity is None else joules / 3_600_000 * intensity
+
+
 def settings():
     path = os.environ.get("BENCHMARK_EMI_SAMPLES")
     if not path:
@@ -19,10 +33,14 @@ def settings():
     intensity = os.environ.get("BENCHMARK_GRID_GCO2E_KWH")
     source = os.environ.get("BENCHMARK_GRID_SOURCE")
     value = float(intensity) if intensity else None
-    if value is not None and (not math.isfinite(value) or value < 0 or not source):
-        raise ValueError("Grid intensity requires a finite nonnegative value and BENCHMARK_GRID_SOURCE")
-    return dict(sample_path=path, energy_source="windows_emi_codecarbon_3.3.3",
-                energy_scope="cpu_package", grid_gco2e_per_kwh=value, grid_source=source)
+    config = dict(sample_path=path, energy_source="windows_emi_codecarbon_3.3.3",
+                energy_scope="cpu_package", grid_gco2e_per_kwh=value, grid_source=source,
+                grid_region=os.environ.get("BENCHMARK_GRID_REGION"),
+                grid_period=os.environ.get("BENCHMARK_GRID_PERIOD"), grid_unit=GRID_UNIT)
+    if value is not None and (not math.isfinite(value) or value < 0 or not has_grid_metadata(config)):
+        raise ValueError("Supply finite nonnegative gCO2e/kWh and real BENCHMARK_GRID_SOURCE, "
+                         "BENCHMARK_GRID_REGION and BENCHMARK_GRID_PERIOD")
+    return config
 
 
 def read_samples(path, offset):
@@ -110,12 +128,13 @@ def summarize(config, offset, log, start, end, sweep):
     for phase in result["phases"].values():
         joules=phase["energy_j"]
         intensity=config["grid_gco2e_per_kwh"]
-        phase["estimated_gco2e"]=None if joules is None or intensity is None else joules/3_600_000*intensity
+        phase["estimated_gco2e"]=emissions(joules, intensity)
     return result
 
 
 def csv_fields(record, phase, prefix=""):
     values = record["phases"][phase]
+    intensity = record["grid_gco2e_per_kwh"] if has_grid_metadata(record) else None
     return {prefix+k:v for k,v in {
         "energy_status":values["status"], "energy_source":record["energy_source"],
         "energy_scope":record["energy_scope"], "energy_channel":record["channel"],
@@ -123,5 +142,7 @@ def csv_fields(record, phase, prefix=""):
         "energy_timing_uncertainty_j":values["timing_uncertainty_j"],
         "energy_clock_alignment_bound_ns":record.get("clock_alignment_bound_ns"),
         "energy_start_utc_ns":values["start_utc_ns"], "energy_end_utc_ns":values["end_utc_ns"],
-        "estimated_gco2e":values["estimated_gco2e"], "grid_gco2e_per_kwh":record["grid_gco2e_per_kwh"],
+        "estimated_gco2e":emissions(values["energy_j"], intensity), "grid_gco2e_per_kwh":intensity,
+        "grid_unit":record.get("grid_unit"), "grid_region":record.get("grid_region"),
+        "grid_period":record.get("grid_period"),
         "grid_source":record["grid_source"]}.items()}
