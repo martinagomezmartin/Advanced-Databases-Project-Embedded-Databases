@@ -71,6 +71,7 @@ public abstract class Worker<T extends BenchmarkModule> implements Runnable {
   private final Histogram<TransactionType> txtRetryDifferent = new Histogram<>();
 
   private boolean seenDone = false;
+  private String lastFailure = "";
   private TransactionStatus lastTransactionStatus = TransactionStatus.UNKNOWN;
 
   public final TransactionStatus getLastTransactionStatus() {
@@ -328,7 +329,8 @@ public abstract class Worker<T extends BenchmarkModule> implements Runnable {
                   end,
                   this.id,
                   prePhase.getId(),
-                  lastTransactionStatus);
+                  lastTransactionStatus,
+                  lastTransactionStatus == TransactionStatus.ERROR ? lastFailure : "");
               intervalRequests.incrementAndGet();
             }
             if (prePhase.isLatencyRun()) {
@@ -418,6 +420,7 @@ public abstract class Worker<T extends BenchmarkModule> implements Runnable {
 
       while (retryCount < maxRetryCount && this.workloadState.getGlobalState() != State.DONE) {
 
+        lastFailure = "other";
         TransactionStatus status = TransactionStatus.UNKNOWN;
 
         if (this.conn == null) {
@@ -485,6 +488,7 @@ public abstract class Worker<T extends BenchmarkModule> implements Runnable {
           break;
 
         } catch (SQLException ex) {
+          lastFailure = failureCategory(databaseType, ex);
           // check if we should attempt to ignore connection errors and reconnect
           boolean isConnectionErrorException = SQLUtil.isConnectionErrorException(ex);
 
@@ -707,6 +711,24 @@ public abstract class Worker<T extends BenchmarkModule> implements Runnable {
         && message != null
         && (message.startsWith("TransactionContext Error: Conflict on update!")
             || message.startsWith("TransactionContext Error: Conflict on tuple deletion!"));
+  }
+
+  static String failureCategory(DatabaseType type, SQLException ex) {
+    String state = ex.getSQLState();
+    String message = String.valueOf(ex.getMessage());
+    if (ex instanceof java.sql.SQLTimeoutException || "HYT00".equals(state)
+        || "HYT01".equals(state) || message.contains("due to statement timeout")
+        || message.contains("due to lock timeout")) {
+      return "timeout";
+    }
+    int code = ex.getErrorCode() & 255;
+    if ("40001".equals(state) || "40P01".equals(state) || "55P03".equals(state)
+        || (type == DatabaseType.SQLITE && (code == 5 || code == 6))
+        || (type == DatabaseType.DUCKDB && (isDuckDBTransactionConflict(ex)
+            || message.contains("database is locked")))) {
+      return "concurrency";
+    }
+    return "other";
   }
 
   private boolean isRetryable(SQLException ex) {

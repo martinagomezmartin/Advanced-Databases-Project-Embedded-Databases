@@ -206,7 +206,7 @@ public class ResultWriter {
       "Latency (microseconds)",
       "Worker Id (start number)",
       "Phase Id (index in config file)",
-      "Transaction Status"
+      "Transaction Status", "Failure Category"
     };
     out.println(StringUtil.join(",", header));
     for (LatencyRecord.Sample s : results.getLatencySamples()) {
@@ -221,6 +221,7 @@ public class ResultWriter {
         Integer.toString(s.getWorkerId()),
         Integer.toString(s.getPhaseId()),
         s.getStatus().name(),
+        s.getFailure(),
       };
       out.println(StringUtil.join(",", row));
     }

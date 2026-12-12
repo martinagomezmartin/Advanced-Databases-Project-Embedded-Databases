@@ -11,7 +11,7 @@ Use Bash, Python 3, Git, and Docker with Compose v2 on the local measurement hos
 ./run.sh standard
 ```
 
-`./run.sh` is equivalent to `./run.sh standard`. Edit the settings at the top of [run.sh](../run.sh) for engines, benchmarks, CH modes, scales, terminals, rates, weights, repetitions, warm-up, duration, seed, resources, and output. The script generates a suite for `benchmark/run.py` from these settings. The default standard campaign has 495 cases and 10 hours 18 minutes 45 seconds of configured warm-up and measurement. Preparation, validation, JVM startup, query drain, complete TPC-H sweeps, and analysis add wall time. OLTP and mixed workloads use 1, 2, 4, and 8 OLTP clients. Analytical-only workloads run once per engine, scale, and repetition with one OLAP client.
+`./run.sh` is equivalent to `./run.sh standard`. Edit the settings at the top of [run.sh](../run.sh) for engines, benchmarks, CH modes, scales, terminals, rates, weights, repetitions, warm-up, duration, seed, resources, and output. The script generates a suite for `benchmark/run.py` from these settings. The default standard campaign has 660 cases and 13 hours 45 minutes of configured warm-up and measurement. Preparation, validation, JVM startup, query drain, complete TPC-H sweeps, and analysis add wall time. OLTP and mixed workloads use 1, 2, 4, and 8 OLTP clients. Analytical-only workloads run once per engine, scale, and repetition with one OLAP client.
 
 | Command | Scope |
 |---|---|
@@ -31,22 +31,139 @@ Use Bash, Python 3, Git, and Docker with Compose v2 on the local measurement hos
 | SQLite | SQLite JDBC | SQLite JDBC | SQLite JDBC |
 | DuckDB | DuckDB JDBC | DuckDB JDBC | DuckDB JDBC |
 | DuckDB over SQLite | SQLite extension, writable attachment | SQLite extension, read-only attachment | Writable / read-only / both connections use the SQLite extension |
+| PostgreSQL (baseline) | JDBC over loopback | JDBC, read-only | Same database for both workloads |
 | Dual | Unsupported | Unsupported | Unsupported on the pinned in-process drivers |
 
-Adding `dual` to `ENGINES` records the optional configuration as `UNSUPPORTED`. An overlapping TPC-C/CH smoke using both SQLite libraries in one JVM ended in a native SQLite JDBC SIGBUS under WAL. Separate-process scheduling and result coordination would be needed to evaluate this option. SQLite serializes writers. The extension preflight exercises direct reads, rollback, and commit visibility across two connections. An unavailable extension or failed capability probe is recorded before the corresponding cases. Query or transaction validation errors fail the affected case, with raw evidence retained. Other cases continue. The build obtains the signed SQLite extension for DuckDB 1.5.6, records its platform binary hash, and runs benchmark containers without a network. [DuckDB SQLite extension documentation](https://duckdb.org/docs/1.5/core_extensions/sqlite)
+Adding `dual` to `ENGINES` records the optional configuration as `UNSUPPORTED`. An overlapping TPC-C/CH smoke using both SQLite libraries in one JVM ended in a native SQLite JDBC SIGBUS under WAL. Separate-process scheduling and result coordination would be needed to evaluate this option. SQLite serializes writers. The extension preflight exercises direct reads, rollback, and commit visibility across two connections. An unavailable extension or failed capability probe is recorded before the corresponding cases. Query or transaction validation errors fail the affected case, with raw evidence retained. Other cases continue. The build obtains the signed SQLite extension for DuckDB 1.5.6, records its platform binary hash, and disables external networking during execution. [DuckDB SQLite extension documentation](https://duckdb.org/docs/1.5/core_extensions/sqlite)
 
-Standalone TPC-C runs only the TPC-C plugin and tables. TPC-H uses its own generator, schema, scale factor, and Q1–Q22 procedures. Its quick scale is SF 0.01 and the default standard scales are SF 0.01, 0.1, and 1. The upstream generator can produce duplicate supplier keys at smaller scales, so the runner requires at least SF 0.01. TPC-C and CH use integer warehouse counts. Each TPC-H repetition runs a fixed-duration serial workload, followed by a separate BenchBase serial sweep that attempts Q1–Q22 in order and records its results under `tpch-sweep/`. The sweep uses BenchBase’s cold/hot query pairs. It does not contribute to the fixed-window throughput or latency. The consolidated CSV reports both missing timed queries and the sweep completion count. TPC-H and CH Q15 use statement-scoped CTEs on the embedded engines. This lets analytical clients share a database and lets extension readers open it read-only.
-Embedded CH Q21 compares each line to the maximum delivery date of its order, retaining ties. All embedded configurations use the same equivalent formulation to avoid a large correlated self-join on attached storage. SQLite stores its TPC-C timestamps as ISO text, which the extension can write.
+Standalone TPC-C runs only the TPC-C plugin and tables. TPC-H uses its own generator, schema, scale factor, and Q1–Q22 procedures. Its quick scale is SF 0.01 and the default standard scales are SF 0.01, 0.1, and 1. The upstream generator can produce duplicate supplier keys at smaller scales, so the runner requires at least SF 0.01. TPC-C and CH use integer warehouse counts. Each TPC-H repetition runs a fixed-duration serial workload, followed by a separate BenchBase serial sweep that attempts Q1–Q22 in order and records its results under `tpch-sweep/`. The sweep uses BenchBase’s cold/hot query pairs. It does not contribute to the fixed-window throughput or latency. The consolidated CSV reports both missing timed queries and the sweep completion count. TPC-H and CH Q15 use statement-scoped CTEs on all campaign engines. This lets analytical clients share a database and lets extension readers open it read-only.
+CH Q21 compares each line to the maximum delivery date of its order, retaining ties. All four configurations use the same equivalent formulation to avoid a large correlated self-join on attached storage. SQLite stores its TPC-C timestamps as ISO text, which the extension can write.
 
 ### Correctness and repeatability
 
-- Data loads once through SQLite per benchmark, scale, and seed. The typed logical digest must match after offline import into native DuckDB. Attachment cases also check the digest through DuckDB's SQLite type mapping. Each repetition restores and hashes a fresh copy.
+- Data loads once through SQLite per benchmark, scale, and seed. The typed logical digest must match after offline import into native DuckDB. Attachment cases also check the digest through DuckDB's SQLite type mapping. Each embedded repetition restores and hashes a fresh copy.
 - Preflight checks overlapping read/write isolation, rollback, and commit visibility. Native writer probes also check conflicting updates. On a disposable snapshot copy, the TPC-C audit checks all five procedures, commits, rollbacks, expected invalid-item aborts, and transaction invariants.
 - The query gate fully consumes all 22 queries on the actual SQL path for each enabled analytical engine. TPC-H uses deterministic parameter samples from the configured seed. Results are compared to native SQLite as typed row multisets, with absolute tolerance `1e-6` plus relative tolerance `1e-12` for numerics. The check covers sampled parameters and result contents. Timed runs can sample different parameters, and live schedules vary with the engine.
 - All cases share the configured container limits and JVM heap. SQLite-backed snapshots use WAL journaling. SQLite JDBC uses FULL synchronous, foreign keys, case-sensitive ASCII LIKE, and a 3000 ms busy timeout. DuckDB's native checkpoint, cache, threading and isolation behavior and the SQLite extension's storage behavior are part of the configurations being compared. WAL lets read-only attachments open the same file during a native SQLite commit. Snapshots are closed and checked for nonempty WAL or journal files before copying. Snapshot copying and validation warm host caches. The protocol checks normal-close persistence.
 - A short case may have no successful analytical operation inside the measurement window, or a busy/conflict error during overlap. It remains `PARTIAL` and is eligible for retry. The full campaign needs validation on the measurement host at the selected scales and concurrency.
 
-Results persist under `OUTPUT_DIR/campaigns/<campaign-id>/`. The manifest records ordered cases, configuration, environment, statuses, and attempts. Each attempt keeps its XML, raw outputs, logs, database copy, and integrity reports. Snapshot and preflight evidence remain under the same output root. Four consolidated CSVs appear under `results/`, with PNG/SVG plots, statistics and inclusion records under `plots/`. Failed, partial, unsupported, interrupted, and superseded attempts remain visible in the CSVs. A newer measured attempt replaces the prior attempt for plotting that case. Exit status 2 means at least one requested case could not complete successfully.
+Results persist under `OUTPUT_DIR/campaigns/<campaign-id>/`. The manifest records ordered cases, configuration, environment, statuses, and attempts. Attempts retain available XML, raw outputs, logs and integrity reports. Embedded trials retain database copies. PostgreSQL clones are disposable. Snapshot and preflight evidence remain under the same output root. Four consolidated CSVs appear under `results/`, with PNG/SVG plots, statistics and inclusion records under `plots/`. Failed, partial, unsupported, interrupted, and superseded attempts remain visible in the CSVs. A newer measured attempt replaces the prior attempt for plotting that case. Exit status 2 means at least one requested case could not complete successfully.
+
+### Four-configuration experimental protocol
+
+See the [validation report](POSTGRES_VALIDATION.md) for measured coverage, conflicts and pilot variability.
+
+The primary configurations are SQLite, DuckDB and DuckDB over SQLite. PostgreSQL
+(baseline) supplies a client-server reference. This is a comparative BenchBase
+experiment, with no claim of audited TPC results.
+
+| Workload | Scale | Active clients | Trials per configuration | Total |
+|---|---|---|---:|---:|
+| TPC-C | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | 48 | 192 |
+| TPC-H | 0.01, 0.1, 1 | 1 | 9 | 36 |
+| CH OLTP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | 48 | 192 |
+| CH OLAP | 1, 2, 4, 8 warehouses | 1 | 12 | 48 |
+| CH mixed | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 plus 1 analytical | 48 | 192 |
+| Total | | | 165 | 660 |
+
+The runner shuffles each of three repetition blocks deterministically with
+seed 42 and executes trials sequentially. Every trial uses a 15 s warm-up and
+a 60 s measurement, unlimited rates and one attempt per operation. TPC-C
+weights are 45/43/4/4/4. CH Q1–Q4 use 3/2/3/2 and Q5–Q22 use 5 each.
+TPC-H uses equal weights and serial execution. Check and quick select the
+smallest scales and one client per active workload, giving 20 cases each.
+Quick uses 1 s warm-up and 3 s measurement. These cases test execution and
+coverage and should be excluded from standard performance estimates.
+
+#### Server and dataset lifecycle
+
+The pinned PostgreSQL 16.10 image supplies the server and command-line tools.
+The runner creates a private UTF-8 cluster with C locale and UTC timestamps.
+Trust authentication is limited to this disposable, isolated container with
+`network_mode: none`, private socket directory and TCP on 127.0.0.1 only.
+Never publish its port or use this configuration for a shared service.
+`pg_ctl -w`, `pg_isready`, SQL and a JDBC probe verify startup. The server
+stops between PostgreSQL cases so embedded trials have no idle server.
+
+PostgreSQL uses BenchBase's PostgreSQL DDL and JDBC dialect. Fixed-width
+character columns become equal-length varchar columns before loading to
+preserve unpadded canonical strings. The loader imports canonical SQLite
+rows using the same typed conversion as DuckDB. Batch rewriting applies only
+to import. It checks ordered logical SHA-256, row counts, key relationships
+and order invariants. Each template is analyzed once and closed to connections.
+The runner creates disposable databases with `CREATE DATABASE ... TEMPLATE`
+for validation and each trial. Both mixed workloads connect to the same clone.
+Server initialization, cloning, integrity checks and cleanup occur outside
+timed phases. A new invocation rebuilds templates from verified snapshots.
+The private cluster resides on the output filesystem and is removed on normal
+exit. A hard kill may leave a hidden `.bench-pg-*` directory. Resume creates a
+fresh cluster and does not adopt an abandoned one.
+
+Workers use PostgreSQL REPEATABLE READ, DuckDB REPEATABLE READ and SQLite
+SERIALIZABLE through JDBC. Isolation and write contention differ between
+implementations. PostgreSQL requires fsync, synchronous_commit and
+full_page_writes enabled. The runner records WAL level, autovacuum, buffer,
+parallelism and work memory settings in the integrity reports. Server defaults
+remain in effect. The inspection connection reports the server default READ
+COMMITTED. BenchBase sets REPEATABLE READ on each workload connection as
+recorded in configuration.xml and execute.stdout.log. PostgreSQL uses the same statement-scoped Q15, CH Q21
+formulation and decimal payment arithmetic as the embedded configurations.
+Successful query comparison covers the fixed validation parameters only.
+
+#### Measurement and operation
+
+Docker applies a single 2 CPU quota, 4 GiB memory ceiling and zero additional
+swap to the complete client, runner and server. PostgreSQL preflight checks
+`cpu.max`, `memory.max`, `memory.swap.max` and the resource counters. See
+`manifest.json` and `preflight/*/capabilities.json`. This is a shared quota,
+without CPU affinity or separate server allocations. Use Docker with cgroup v2.
+Loopback includes JDBC serialization and local TCP overhead. It does not model
+a remote host. Snapshot preparation and validation can warm OS caches.
+
+The main resource plots use cgroup CPU usage and memory.current, including
+page cache, sampled every 0.5 s over the execution process including startup,
+warm-up and drain. JVM-only CPU and RSS remain diagnostic columns. Do not
+add them to the cgroup totals. PostgreSQL storage uses pg_database_size after
+execution and excludes cluster-wide WAL, other databases and templates.
+Package energy includes both processes and unrelated host activity. Missing
+EMI data is reported as unavailable. See the Windows section below.
+
+Measured raw rows retain SUCCESS, USER_ABORTED, ERROR and UNKNOWN. Failure
+Category distinguishes recognized concurrency conflicts, SQL timeouts and
+other errors. Unrecognized errors remain in other_errors. Process timeouts
+are recorded separately in timed_out. Goodput counts successes only. Failed
+and unsupported cases remain in experiments.csv and inclusions.csv. PARTIAL
+measurements contribute where the metric is available. Inspect error counts,
+missing queries, valid repetitions and superseded attempts before comparing.
+
+For a new campaign, run from the repository root. Start a fresh output root
+when changing the image or protocol. Export the same OUTPUT_DIR and EMI settings
+in each terminal. Keep the validation runs separate from the main campaign.
+
+```bash
+OUTPUT_DIR="$PWD/benchmark-data/smoke" ./run.sh check
+OUTPUT_DIR="$PWD/benchmark-data/smoke" ./run.sh quick
+export OUTPUT_DIR="$PWD/benchmark-data/four-engine"
+mkdir -p "$OUTPUT_DIR"
+set -o pipefail
+./run.sh standard 2>&1 | tee -a "$OUTPUT_DIR/standard.log"
+# Monitor in a second terminal
+tail -f "$OUTPUT_DIR/standard.log"
+# After an interruption
+./run.sh resume 2>&1 | tee -a "$OUTPUT_DIR/standard.log"
+./run.sh analysis
+```
+
+Budget at least 250 GiB of free local output space plus image space. Initial
+embedded trial copies alone are approximately 143 GiB by interpolation from
+existing readiness snapshots. Allow for snapshots, transient templates,
+database growth, WAL, logs, plots and retries. Check `du -sh "$OUTPUT_DIR"`
+and `df -h "$OUTPUT_DIR"`. The 13 h 45 min phase budget excludes all setup,
+checks, sweeps, drain, retries and plotting. For planning, 10–40 seconds
+of extra work per trial and 4–9 hours for one-time loading, engine verification
+and sweeps imply roughly 20–30 hours on a similar host. The SF 1 PostgreSQL
+import alone took about 17 minutes. These figures are estimates, not bounds.
+Repeated resume attempts can add substantial verification time.
 
 ## Direct BenchBase / Compose reference
 
@@ -66,25 +183,20 @@ artifacts are deliberately ignored and are not needed to build or run.
 
 Install Git and Docker Engine with Compose v2 (or Docker Desktop in Linux-container
 mode). Java, Maven, SQLite, DuckDB and Python need no host installation. Prefer
-native Linux Docker for final measurements. Reserve at least 10 GB of free Docker
-storage for the image, initial snapshots, retained databases and outputs; larger
-scales/repetition counts need substantially more. Do not run competing benchmark
+native Linux Docker for final measurements. For campaign disk planning see the four-configuration protocol above. Do not run competing benchmark
 containers or unrelated heavy tasks on the measurement host.
 
-Clone the existing group repository. Until this integration is merged into `main`,
-use its integration branch explicitly (these commands work after that branch has
-been published):
+Use the repository revision containing the four-engine runner.
 
 ```sh
-git clone --branch integrate-benchbase-duckdb https://github.com/martinagomezmartin/Advanced-Databases-Project-Embedded-Databases.git
+git clone https://github.com/martinagomezmartin/Advanced-Databases-Project-Embedded-Databases.git
 cd Advanced-Databases-Project-Embedded-Databases/benchbase
 export SOURCE_REVISION="$(git rev-parse HEAD)"
 docker compose build benchmark analysis
 docker compose run --rm benchmark --check
 ```
 
-After it is merged, a normal clone of `main` includes the same directory; omit
-`--branch integrate-benchbase-duckdb`. On PowerShell, use
+On PowerShell, use
 `$env:SOURCE_REVISION = git rev-parse HEAD` instead of `export`. The build records
 the group repository revision plus a source SHA-256 manifest covering
 the actual integration files, even for a dirty checkout. With no build argument,
@@ -94,15 +206,10 @@ source/configuration defaults change; source is copied into the image, not mount
 
 Pinned components: Temurin Java **23.0.2+7** (official multi-platform image digest
 in Dockerfile), Maven wrapper **3.8.4**, SQLite JDBC **3.47.1.0**, DuckDB JDBC
-**1.5.6.0**. One Maven invocation with both profiles produces one shared JAR.
-The runner uses Python's standard library; analysis uses Python **3.12.12** and
-fully versioned requirements in `benchmark/analysis-requirements.txt`. Ubuntu
-runtime Python is supplied by the base distribution; its actual version is recorded.
-
-Both database engines execute inside the Java benchmark process. There are no
-database server containers, network database connections, or engine-specific
-storage mounts. The build downloads dependencies; benchmark execution needs no
-database service or internet access.
+**1.5.6.0** and PostgreSQL JDBC **42.7.4**. All three profiles build one
+shared JAR. Python **3.12.12** runs the benchmark and analysis scripts.
+Embedded engines execute inside the JVM. PostgreSQL runs separately in the
+same container. All external downloads take place at build time.
 
 ## 2. Run an individual experiment
 
@@ -202,12 +309,12 @@ BENCHMARK_CPUS=4 BENCHMARK_MEMORY=8g docker compose run --rm benchmark --suite q
 
 In PowerShell set `$env:BENCHMARK_CPUS="4"` and `$env:BENCHMARK_MEMORY="8g"` first.
 Defaults are2 CPUs and4GiB; memory+swap limit equals memory (no extra swap budget).
-Java uses the same fixed128MiB initial/512MiB maximum heap for both engines.
-Container limits cover the JVM, native engines and runner together. Native engine
+Java uses the same fixed128MiB initial/512MiB maximum heap for all configurations.
+Container limits include the JVM, native engines, PostgreSQL and runner together. Native engine
 allocators/caches and DuckDB internal query threads remain architectural defaults,
 not artificially equalized; actual settings and cgroup limits are recorded. An
 engine can exceed available resources and fail; preserve the failure, then choose
-an adequately sized, documented resource budget for both engines.
+an adequately sized, documented resource budget for all configurations.
 
 Database files, logs, results, preparation inputs and plots default to the
 `benchmark_data` named volume under `/benchmark-data`. They are not written into
@@ -258,7 +365,7 @@ This avoids independently generated clocks and data drift:
 - Delivery now keeps SUM and the customer increment as BigDecimal rather than
   round-tripping through Java float. The earlier discrepancy was reproduced at
   high amounts by a focused test, then eliminated in the actual procedure helper
-  path for both engines. No order-selection/commit logic was changed.
+  path for all configurations. No order-selection/commit logic was changed.
 
 Both physical snapshots are fully loaded, logical-digest matched, closed and
 checkpointed before being copied. Relevant nonempty WAL/journal files cause a
@@ -342,7 +449,7 @@ Query latency is elapsed time of the real procedure including result consumption
 latencies. No claim is made that every query executes once in a random short run.
 For a single-query study set exactly one query weight to100 and the others to0.
 
-Resource sampling uses Linux `/proc/<java-pid>/stat` every0.5s, recording cumulative
+Additional JVM-only sampling uses Linux `/proc/<java-pid>/stat` every0.5s, recording cumulative
 CPU seconds and RSS bytes. CPU percent is relative to one core (two fully busy
 cores can report200%); mean RSS/peak RSS are observed samples, not a guaranteed
 instantaneous peak, allocator size or Java-only heap. The scope includes startup,
@@ -353,7 +460,7 @@ after process exit. Do not infer power-loss durability from normal reopen checks
 All experiment identifiers are unique; no repetition overwrites another.
 Consolidated CSVs are derived files deliberately regenerated from retained
 experiment metadata. Analysis invocations create unique output directories too.
-No automatic cleanup deletes previous experiment databases. Plan disk capacity
+Embedded trial databases persist. PostgreSQL clones are dropped after use. Plan disk capacity
 accordingly. Never use `docker compose down -v` on evidence you want to retain:
 it explicitly deletes the named volume.
 

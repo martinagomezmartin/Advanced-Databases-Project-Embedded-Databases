@@ -59,16 +59,16 @@ public class Q15 extends GenericQuery {
     return query_stmt;
   }
 
-  private boolean embedded() {
-    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  private boolean usesStatementCte() {
+    return getDbType() == DatabaseType.POSTGRES || getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
   }
 
   @Override
   public PreparedStatement prepareQuery(Connection conn) throws SQLException {
-    if (!embedded()) {
+    if (!usesStatementCte()) {
       return super.prepareQuery(conn);
     }
-    // Keep the dialect's SELECT, but scope the relation to the statement for embedded readers.
+    // Keep the dialect's SELECT, but scope the relation to the statement for read-only readers.
     String definition = createview_stmt.getSQL().split("(?i)\\s+AS\\s+", 2)[1];
     return conn.prepareStatement(
         "WITH revenue0(supplier_no, total_revenue) AS (" + definition + ") " + query_stmt.getSQL());
@@ -76,7 +76,7 @@ public class Q15 extends GenericQuery {
 
   @Override
   public void run(Connection conn) throws SQLException {
-    if (embedded()) {
+    if (usesStatementCte()) {
       super.run(conn);
       return;
     }

@@ -7,6 +7,9 @@ from pathlib import Path
 import statistics
 import uuid
 
+def engine_label(engine):
+    return "PostgreSQL (baseline)" if engine == "postgres" else engine
+
 def read(path):
     with path.open(encoding="utf-8") as f:
         return list(csv.DictReader(f))
@@ -40,14 +43,14 @@ def main(argv=None):
         superseded = row.get("superseded") == "True"
         included = (not superseded and row["status"] in ("PASS","PARTIAL")
                     and number(row,"measured_seconds") is not None)
-        inclusion.append(dict(experiment_id=row["experiment_id"],status=row["status"],included=included,
+        inclusion.append(dict(experiment_id=row["experiment_id"],engine=row["engine"],engine_label=engine_label(row["engine"]),status=row["status"],included=included,
                               reason="Completed measurement; PARTIAL errors/coverage retained" if included else ("Superseded by another measured attempt of this case" if superseded else row.get("error") or "No valid completed measurement")))
     with (output/"inclusions.csv").open("w",newline="",encoding="utf-8") as f:
         w=csv.DictWriter(f,fieldnames=list(inclusion[0]));w.writeheader();w.writerows(inclusion)
     allowed={x["experiment_id"] for x in inclusion if x["included"]}
     valid=[r for r in experiments if r["experiment_id"] in allowed]
     statistics_rows=[]
-    all_engines = ("sqlite", "duckdb", "duckdb-sqlite", "dual")
+    all_engines = ("sqlite", "duckdb", "duckdb-sqlite", "postgres", "dual")
     engines = [engine for engine in all_engines if any(row["engine"] == engine for row in experiments)]
     bar_width = .8 / max(len(engines), 1)
     def shift(index):
@@ -70,7 +73,7 @@ def main(argv=None):
                 mean,spread,count=summarize(values)
                 xs.append(i+shift(n));ys.append(mean);sd.append(spread if spread is not None else 0);ns.append(count)
                 statistics_rows.append(dict(plot=name,group=category,engine=engine,metric=field,mean=mean,sd=spread,valid_repetitions=count,unit=unit))
-            ax.bar(xs,ys,width=bar_width,label=engine)
+            ax.bar(xs,ys,width=bar_width,label=engine_label(engine))
             errors=[(x,y,s) for x,y,s,nrep in zip(xs,ys,sd,ns) if nrep>1]
             if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
             for x,y,nrep in zip(xs,ys,ns):ax.annotate(f"n={nrep}",(x,y),xytext=(0,5),textcoords="offset points",ha="center",fontsize=8)
@@ -95,9 +98,14 @@ def main(argv=None):
     bars(valid,"measured_terminal_error_fraction","Terminal error fraction (expected aborts separate)","fraction of measured operations","terminal-errors",failure)
     bars(valid,"full_run_retryable_failed_attempts","Recognized retryable failed attempts (full run, including warmup)","failed attempts/run","retryable-conflicts")
     bars(valid,"sqlite_busy_log_occurrences","SQLite BUSY occurrences in full-run warning logs (not measured-only)","log occurrences/run","sqlite-busy")
-    bars(valid,"cpu_percent_one_core_mean","Sampled Java CPU, whole process (100% = one logical core)","% of one core","cpu")
-    bars(valid,"sampled_rss_mean_bytes","Sampled Java resident memory, whole process","bytes","memory-mean")
-    bars(valid,"sampled_rss_peak_bytes","Sampled Java peak resident memory, whole process","bytes","memory-peak")
+    if any(number(r,"cgroup_cpu_percent") is not None for r in valid):
+        bars(valid,"cgroup_cpu_percent","Container CPU including database and client","% of one core","cpu")
+        bars(valid,"cgroup_memory_mean_bytes","Mean container memory including cache","bytes","memory-mean")
+        bars(valid,"cgroup_memory_peak_bytes","Sampled peak container memory including cache","bytes","memory-peak")
+    else:
+        bars(valid,"cpu_percent_one_core_mean","Sampled Java CPU, whole process (100% = one logical core)","% of one core","cpu")
+        bars(valid,"sampled_rss_mean_bytes","Sampled Java resident memory, whole process","bytes","memory-mean")
+        bars(valid,"sampled_rss_peak_bytes","Sampled Java peak resident memory, whole process","bytes","memory-peak")
     bars(valid,"database_bytes","Database size after normal process exit","bytes","database-size")
     for field, title, unit, filename in (
         ("energy_j", "CPU package energy in measurement window", "J", "package-energy"),
@@ -123,7 +131,7 @@ def main(argv=None):
                 if not values:continue
                 mean,sd,n=summarize(values);xs.append(q+shift(offset));means.append(mean);spreads.append(sd)
                 statistics_rows.append(dict(plot="query-"+condition,group=f"Q{q}",engine=engine,metric="mean_success_latency_ms",mean=mean,sd=sd,valid_repetitions=n,unit="ms"))
-            ax.bar(xs,means,width=bar_width,label=engine)
+            ax.bar(xs,means,width=bar_width,label=engine_label(engine))
             errors=[(x,y,s) for x,y,s in zip(xs,means,spreads) if s is not None]
             if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=2)
         ax.set_xticks(range(1,23),[f"Q{q}" for q in range(1,23)],rotation=45)
@@ -147,7 +155,7 @@ def main(argv=None):
                 mean,spread,n=summarize(values);xs.append(size);ys.append(mean);sd.append(spread);any_values=True
                 statistics_rows.append(dict(plot="olap-scale-"+comparison,group=str(size),engine=engine,metric="olap_mean_success_latency_ms",mean=mean,sd=spread,valid_repetitions=n,unit="ms"))
             if xs:
-                ax.plot(xs,ys,marker="o",label=engine)
+                ax.plot(xs,ys,marker="o",label=engine_label(engine))
                 errors=[(x,y,s) for x,y,s in zip(xs,ys,sd) if s is not None]
                 if errors:ax.errorbar(*zip(*errors),fmt="none",ecolor="black",capsize=3)
         ax.set_xlabel("TPC-H scale factor" if rows[0].get("benchmark") == "tpch" else "warehouses");ax.set_ylabel("ms, successful query mean per repetition ± SD")
@@ -159,7 +167,9 @@ def main(argv=None):
         for ext in ("png","svg"):fig.savefig(output/("olap-scale-"+comparison+"-"+env[:4]+"."+ext),dpi=160)
         plt.close(fig)
     with (output/"statistics.csv").open("w",newline="",encoding="utf-8") as f:
-        fields=["plot","group","engine","metric","mean","sd","valid_repetitions","unit"]
+        for row in statistics_rows:
+            row["engine_label"] = engine_label(row["engine"])
+        fields=["engine_label","plot","group","engine","metric","mean","sd","valid_repetitions","unit"]
         w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(statistics_rows)
     (output/"README.txt").write_text(
         f"Input experiments: {len(experiments)}; completed measurements included: {len(valid)}.\n"
@@ -169,7 +179,7 @@ def main(argv=None):
         "No percentiles are pooled or calculated from aggregated percentiles. Missing latencies/resources are omitted, not zero.\n"
         "Q1-Q22 are randomly sampled by BenchBase, not guaranteed to execute in a short run. Missing query bars mean unobserved, not fast.\n"
         "Disabled workloads are omitted from their throughput/query plots; active workloads with zero observed completions retain their measured zero goodput.\n"
-        "CPU/RSS cover the whole Java process, including warmup/drain, not just measured phases. Retry conflicts are full-run counts.\n"
+        "Container metrics include server, JVM, runner and cache during execution including warmup/drain. Legacy plots use JVM CPU/RSS. Retry conflicts are full-run counts.\n"
         "SQLite BUSY is not a framework retry in the pinned driver; the separate log plot prevents interpreting retry-count zero as no contention.\n"
         "Different setting/environment keys are separate categories. Cross-size aggregate query means depend on observed query mix; use matched per-query plots for comparisons.\n",
         encoding="utf-8")

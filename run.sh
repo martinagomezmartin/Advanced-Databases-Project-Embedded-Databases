@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Campaign settings. Keep all workload settings here; direct Compose runs retain their own defaults.
-ENGINES=(sqlite duckdb duckdb-sqlite)
+ENGINES=(sqlite duckdb duckdb-sqlite postgres)
 BENCHMARKS=(tpcc tpch ch)
 CH_MODES=(oltp olap mixed)
 TPCC_SCALES=(1 2 4 8)

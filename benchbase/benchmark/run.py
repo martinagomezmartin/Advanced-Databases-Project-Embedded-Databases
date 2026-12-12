@@ -1,4 +1,4 @@
-"""Sequential, persistent embedded database experiments. Python standard library only."""
+"""Sequential embedded and PostgreSQL experiments. Python standard library only."""
 import argparse
 import contextlib
 import csv
@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import energy
+import pgserver
 
 HERE = Path(__file__).resolve().parent
 DEFAULTS = dict(engine="duckdb", benchmark="ch", workload="mixed", scale=1, duration=60, warmup=10,
@@ -32,14 +33,14 @@ DEFAULTS = dict(engine="duckdb", benchmark="ch", workload="mixed", scale=1, dura
 TRANSACTIONS = ["NewOrder", "Payment", "OrderStatus", "Delivery", "StockLevel"]
 QUERIES = [f"Q{i}" for i in range(1, 23)]
 PROTOCOL = "canonical-v4-tpcc-ch-tpch-sqlite-wal"
-ENGINES = ("sqlite", "duckdb", "duckdb-sqlite", "dual")
+ENGINES = ("sqlite", "duckdb", "duckdb-sqlite", "postgres", "dual")
 PLUGINS = {"tpcc": "tpcc", "tpch": "tpch", "ch": "tpcc,chbenchmark"}
 STABLE_ENVIRONMENT = (
     "platform", "machine", "processor", "cpu_model", "physical_memory_bytes", "logical_cpus",
     "cgroup_cpu_max", "cgroup_memory_max", "cgroup_v1_cpu_quota", "cgroup_v1_memory_limit",
     "requested_cpus", "requested_memory", "java_version", "python_version", "jar_sha256",
     "dependencies", "container", "source_manifest_sha256", "helpers", "extensions",
-    "storage_environment", "energy_settings",
+    "storage_environment", "energy_settings", "cgroup_swap_max", "postgres_version",
 )
 
 def write_json(path, data):
@@ -191,18 +192,20 @@ def make_config(c, database, path, template, full_sweep=False):
     return url
 
 def storage_engine(engine):
-    return "duckdb" if engine == "duckdb" else "sqlite"
+    return engine if engine in ("postgres", "duckdb") else "sqlite"
 
 def sql_engine(engine):
-    return "sqlite" if engine == "sqlite" else "duckdb"
+    return engine if engine in ("postgres", "sqlite") else "duckdb"
 
 def driver(engine):
-    return {"sqlite": "org.sqlite.JDBC", "duckdb": "org.duckdb.DuckDBDriver"}[sql_engine(engine)]
+    return {"postgres": "org.postgresql.Driver", "sqlite": "org.sqlite.JDBC", "duckdb": "org.duckdb.DuckDBDriver"}[sql_engine(engine)]
 
 def isolation(engine):
     return "TRANSACTION_SERIALIZABLE" if sql_engine(engine) == "sqlite" else "TRANSACTION_REPEATABLE_READ"
 
 def jdbc(engine, path, read_only=False):
+    if engine == "postgres":
+        return pgserver.url(read_only=read_only)
     path = Path(path).resolve().as_posix()
     if engine == "duckdb-sqlite":
         return "jdbc:duckdb:sqlite:" + ("ro:" if read_only else "rw:") + path
@@ -267,6 +270,18 @@ def campaign_lock(path):
             raise RuntimeError(f"Another campaign is using {path.parent}") from exc
         yield
 
+def validate_limits(root):
+    quota, period = (root/"cpu.max").read_text().split()
+    if (quota == "max" or int(quota) != 2 * int(period)
+            or (root/"memory.max").read_text().strip() != str(4 * 1024**3)
+            or (root/"memory.swap.max").read_text().strip() != "0"):
+        raise RuntimeError("Expected cgroup v2 limits of 2 CPUs, 4 GiB RAM and zero swap")
+    cgroup_sample(root)
+
+def cgroup_sample(root=Path("/sys/fs/cgroup")):
+    stat = dict(line.split() for line in (root/"cpu.stat").read_text().splitlines())
+    return int(stat["usage_usec"])/1e6, int((root/"memory.current").read_text())
+
 def proc_sample(pid):
     """Linux process CPU seconds and RSS bytes. Missing support stays None."""
     try:
@@ -313,6 +328,13 @@ def invoke(command, directory, label, cwd, timeout=3600, sample=False, database=
         child_env = dict(os.environ, BENCHMARK_SPILL_DIR=str(directory.resolve()))
         if energy_config:
             child_env["BENCHMARK_ENERGY_TRACE"] = "1"
+        baseline = None
+        if sample:
+            try:
+                baseline, _ = cgroup_sample()
+            except (OSError, KeyError, ValueError):
+                if os.environ.get("BENCHMARK_CPUS"):
+                    raise
         process_start_ns = time.time_ns()
         process = subprocess.Popen(command, cwd=cwd, stdout=out, stderr=err, env=child_env)
         try:
@@ -329,6 +351,9 @@ def invoke(command, directory, label, cwd, timeout=3600, sample=False, database=
                     if cpu is not None:
                         previous = now, cpu
                     row = dict(elapsed_s=now, cpu_seconds=cpu, cpu_percent_one_core=percent, rss_bytes=rss)
+                    if baseline is not None:
+                        usage, memory = cgroup_sample()
+                        row.update(cgroup_cpu_seconds=usage-baseline,cgroup_memory_bytes=memory)
                     if database:
                         row.update(storage_sizes(database))
                     samples.append(row)
@@ -346,6 +371,8 @@ def invoke(command, directory, label, cwd, timeout=3600, sample=False, database=
     result = dict(exit_code=code, timed_out=timed_out, interrupted=interrupted, wall_seconds=time.monotonic()-started,
                   command=command, resource_samples=samples)
     write_json(logs/(label+".process.json"), result)
+    if sample:
+        write_csv(directory/"metrics.csv",samples)
     if energy_config:
         record = energy.summarize(energy_config, sample_offset, logs/(label+".stdout.log"),
                                   process_start_ns, process_end_ns, directory.name == "tpch-sweep")
@@ -382,6 +409,8 @@ def environment(app, java):
     return dict(energy_settings=energy_settings, platform=platform.platform(), machine=platform.machine(), logical_cpus=os.cpu_count(),
                 processor=platform.processor(),cpu_model=cpu_model,physical_memory_bytes=int(memory_total.group(1))*1024 if memory_total else None,
                 cpuinfo=cpuinfo, memoryinfo=memoryinfo,
+                cgroup_swap_max=content("/sys/fs/cgroup/memory.swap.max"),
+                postgres_version=subprocess.check_output(["postgres","--version"],text=True).strip() if shutil.which("postgres") else None,
                 cgroup_cpu_max=content("/sys/fs/cgroup/cpu.max"), cgroup_memory_max=content("/sys/fs/cgroup/memory.max"),
                 cgroup_v1_cpu_quota=content("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
                 cgroup_v1_memory_limit=content("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
@@ -394,7 +423,7 @@ def environment(app, java):
                 helpers={str(p.relative_to(app)):sha(p) for p in sorted((app/"classes").rglob("*.class"))},
                 extensions={str(p.relative_to(app)):sha(p) for p in sorted((app/".duckdb/extensions").rglob("*.duckdb_extension"))},
                 storage_environment=os.environ.get("BENCHMARK_STORAGE_ENVIRONMENT"),
-                container=Path("/.dockerenv").exists(), resource_scope="Whole Java process, including startup/warmup/drain; Linux /proc sampling every 0.5s")
+                container=Path("/.dockerenv").exists(), resource_scope="Container cgroup v2 including client, server, runner and page cache; JVM /proc separately; startup/warmup/drain included, 0.5s sampling")
 
 def config_identity(config, across_scales=False, data_digest=None):
     excluded={'engine','repetitions'} | ({'scale'} if across_scales else set())
@@ -515,7 +544,10 @@ def collect(folder, config, process):
     def aggregate(names):
         subset=[s for name in names for s in by_name[name]]
         successes=[float(s["Latency (microseconds)"])/1000 for s in subset if s["Transaction Status"]=="SUCCESS"]
-        return dict(measured_operations=len(subset),successful_operations=len(successes),
+        errors=[s.get("Failure Category") for s in subset if s["Transaction Status"]=="ERROR"]
+        return dict(concurrency_errors=errors.count("concurrency"),timeouts=errors.count("timeout"),
+                    other_errors=len(errors)-errors.count("concurrency")-errors.count("timeout"),
+                    measured_operations=len(subset),successful_operations=len(successes),
                     terminal_errors=sum(s["Transaction Status"]=="ERROR" for s in subset),
                     expected_user_aborts=sum(s["Transaction Status"]=="USER_ABORTED" for s in subset),
                     unknown_outcomes=sum(s["Transaction Status"]=="UNKNOWN" for s in subset),
@@ -539,9 +571,17 @@ def collect(folder, config, process):
     resources=dict(cpu_percent_one_core_mean=statistics.mean(cpu) if cpu else None,
                    sampled_rss_mean_bytes=statistics.mean(rss) if rss else None,sampled_rss_peak_bytes=max(rss) if rss else None,
                    sample_count=len(process["resource_samples"]))
+    cg=[r for r in process["resource_samples"] if "cgroup_memory_bytes" in r]
+    if cg:
+        resources.update(cgroup_cpu_seconds=cg[-1]["cgroup_cpu_seconds"],
+                         cgroup_cpu_percent=100*cg[-1]["cgroup_cpu_seconds"]/max(cg[-1]["elapsed_s"],1e-9),
+                         cgroup_memory_mean_bytes=statistics.mean(r["cgroup_memory_bytes"] for r in cg),
+                         cgroup_memory_peak_bytes=max(r["cgroup_memory_bytes"] for r in cg))
     groups=dict(oltp=aggregate(tx_types),olap=aggregate(query_types))
     status="PASS"
-    if any(v is None for v in full.values()) or full["terminal_errors"] or any(x["unknown_outcomes"] for x in types): status="PARTIAL"
+    if (any(v is None for v in full.values()) or full["terminal_errors"]
+            or any(x["unknown_outcomes"] or x["terminal_errors"] for x in types)):
+        status="PARTIAL"
     for kind in ("oltp","olap"):
         if config["workload"] in (kind,"mixed") and groups[kind]["successful_operations"]==0: status="PARTIAL"
     if config.get("tpch_complete") and missing_queries:
@@ -575,8 +615,9 @@ def consolidate(output):
                     retry_attempts=meta["configuration"]["retry_attempts"],duration_s=meta["configuration"]["duration"],warmup_s=meta["configuration"]["warmup"],
                     configuration_key=meta.get("configuration_key"),comparison_key=meta.get("comparison_key"),environment_key=meta.get("environment_key"),
                     data_protocol=meta.get("data_protocol") or meta.get("snapshot",{}).get("identity",{}).get("protocol"))
+        common["engine_label"] = "PostgreSQL (baseline)" if common["engine"] == "postgres" else common["engine"]
         processes = [folder/"logs/execute.process.json", folder/"tpch-sweep/logs/execute.process.json"]
-        row=dict(common,error=meta.get("error"),superseded=False,
+        row=dict(common,energy_status="unavailable",energy_scope="cpu_package",error=meta.get("error"),superseded=False,
                  timed_out=meta.get("timed_out", False) or any(
                      load_json(path).get("timed_out", False) for path in processes if path.is_file()))
         if (folder/"summary.json").exists():
@@ -640,7 +681,8 @@ def verification_copy(source, expected, target):
 
 def verified_queries(runtime, folder, engine, source, expected, config):
     folder.mkdir()
-    with verification_copy(source, expected, folder/"validation.db") as database:
+    with (runtime.pg.clone() if engine == "postgres" else
+          verification_copy(source, expected, folder/"validation.db")) as database:
         runtime.helper(folder, "queries", "queries", sql_engine(engine),
                        jdbc(engine, database, read_only=True), config["benchmark"],
                        config["scale"], config["seed"], folder)
@@ -730,7 +772,7 @@ def verify_case(runtime, config, snapshot_dir, snap, output, context):
                 reader = engine
                 storage = storage_engine(reader)
                 candidate = verified_queries(runtime, folder/"candidate", reader, snapshot_dir/(storage+".db"),
-                                             snap["file_sha256"][storage], config)
+                                             snap["file_sha256"].get(storage), config)
                 compare_queries(reference, candidate, folder/"comparison.json")
             phases[query_key] = str(reference if engine == "sqlite" else folder/"comparison.json")
         if validate_olap:
@@ -738,15 +780,19 @@ def verify_case(runtime, config, snapshot_dir, snap, output, context):
         if validate_oltp and tx_key not in phases:
             storage = storage_engine(engine)
             database = folder/"transaction-verification.db"
-            restore(snapshot_dir/(storage+".db"),database,snap["file_sha256"][storage])
-            runtime.audit(folder,engine,jdbc(engine,database),benchmark)
+            if engine == "postgres":
+                with runtime.pg.clone():
+                    runtime.audit(folder,engine,jdbc(engine,None),benchmark)
+            else:
+                restore(snapshot_dir/(storage+".db"),database,snap["file_sha256"][storage])
+                runtime.audit(folder,engine,jdbc(engine,database),benchmark)
+                check_quiescent(database)
+                database.unlink()
             outcomes = load_json(folder/"transactions.json")
             if len(outcomes) != len(TRANSACTIONS) or any(row["status"] != "PASS" for row in outcomes):
                 raise RuntimeError(f"Transaction correctness checks failed; see {folder/'transactions.json'}")
             if load_json(folder/"expected-abort.json")["status"] != "PASS":
                 raise RuntimeError("Expected-abort rollback check failed")
-            check_quiescent(database)
-            database.unlink()
             phases[tx_key] = str(folder/"transactions.json")
         if validate_oltp:
             evidence["checks"]["transactional"] = phases[tx_key]
@@ -782,7 +828,7 @@ def experiment(runtime, config, repetition, data, output, env, suite_id, *, cont
         else:
             run_case(runtime, config, folder, meta, data, output, context, verify_only)
     except KeyboardInterrupt:
-        meta.update(status="FAIL",error="Interrupted by user")
+        meta.update(status="INTERRUPTED",error="Interrupted by user")
         raise
     except Exception as exc:
         meta.update(status="FAIL",error=str(exc) or "Interrupted",timed_out=stage_timed_out(exc))
@@ -804,15 +850,48 @@ def run_case(runtime, config, folder, meta, data, output, context, verify_only):
         raise
     meta["snapshot"]=snap
     meta["configuration_key"]=config_identity(config,data_digest=snap['integrity']['logicalSha256'])
+    if config["engine"] == "postgres":
+        if not hasattr(runtime, "pg"):
+            runtime.pg = pgserver.Cluster()
+        with runtime.pg.active(folder):
+            def load(url):
+                report = folder/"postgres-import.json"
+                runtime.helper(folder, "postgres-import", "postgres", jdbc("sqlite",snapshot_dir/"sqlite.db"),
+                               jdbc("duckdb",snapshot_dir/"duckdb.db"),url,config["scale"],report,config["benchmark"])
+                imported = load_json(report)
+                if (imported["logicalSha256"] != snap["integrity"]["logicalSha256"] or
+                        imported["counts"] != snap["integrity"]["sqlite"]["counts"]):
+                    raise RuntimeError("PostgreSQL canonical data mismatch")
+            runtime.pg.prepare(snap["key"], load)
+            meta["postgres_template"] = runtime.pg.template
+            meta["postgres_logical_sha256"] = snap["integrity"]["logicalSha256"]
+            verify_and_execute(runtime,config,folder,meta,output,context,verify_only,snapshot_dir,snap)
+    else:
+        verify_and_execute(runtime,config,folder,meta,output,context,verify_only,snapshot_dir,snap)
+
+def verify_and_execute(runtime,config,folder,meta,output,context,verify_only,snapshot_dir,snap):
     if context is not None:
         meta["validation"] = verify_case(runtime,config,snapshot_dir,snap,output,context)
     if verify_only:
         meta["status"] = "VERIFIED"
         return
+    if config["engine"] == "postgres":
+        with runtime.pg.clone():
+            execute_restored(runtime,config,folder,meta,None)
+        return
     database=folder/"database.db"
     storage=storage_engine(config["engine"])
     source=snapshot_dir/(storage+".db")
     restore(source,database,snap["file_sha256"][storage])
+    execute_restored(runtime,config,folder,meta,database)
+    check_quiescent(source)
+    if sha(source) != snap["file_sha256"][storage]:
+        raise RuntimeError("Initial snapshot changed during experiment")
+    if config["workload"] == "olap" and sha(database) != snap["file_sha256"][storage]:
+        raise RuntimeError("Read-only workload changed its restored database")
+
+def execute_restored(runtime,config,folder,meta,database):
+    storage=storage_engine(config["engine"])
     meta["restoration_verified"]=True
     make_config(config,database,folder/"configuration.xml",runtime.config_path(config["benchmark"]))
     inspect_url=jdbc(storage,database)
@@ -822,9 +901,8 @@ def run_case(runtime, config, folder, meta, data, output, context, verify_only):
     write_json(folder/"metadata.json",meta)
     process=runtime.bench(folder,"execute",folder/"configuration.xml",PLUGINS[config["benchmark"]],"execute",True,database,
                           timeout=config["duration"]+config["warmup"]+600)
-    write_csv(folder/"metrics.csv",process["resource_samples"])
     summary=collect(folder,config,process)
-    summary["storage"]=storage_sizes(database)
+    summary["storage"]=storage_sizes(database) if database else {}
     write_json(folder/"summary.json",summary)
     if config.get("tpch_complete"):
         sweep = folder/"tpch-sweep"
@@ -840,11 +918,9 @@ def run_case(runtime, config, folder, meta, data, output, context, verify_only):
         write_json(folder/"summary.json",summary)
     runtime.helper(folder,"inspect-after","inspect",storage,inspect_url,config["scale"],
                    folder/"integrity-after.json","false",config["benchmark"])
-    check_quiescent(source)
-    if sha(source) != snap["file_sha256"][storage]:
-        raise RuntimeError("Initial snapshot changed during experiment")
-    if config["workload"] == "olap" and sha(database) != snap["file_sha256"][storage]:
-        raise RuntimeError("Read-only workload changed its restored database")
+    if storage == "postgres":
+        summary["storage"]["database_bytes"] = load_json(folder/"integrity-after.json")["database_bytes"]
+        write_json(folder/"summary.json",summary)
     meta["status"]=summary["status"]
 
 def preflight(runtime, directory, cases):
@@ -853,6 +929,16 @@ def preflight(runtime, directory, cases):
     report = load_json(directory/"drivers.json")
     selected = {c["engine"] for c,_ in cases if not unsupported(c)}
     failures = {}
+    if "postgres" in selected:
+        try:
+            validate_limits(Path("/sys/fs/cgroup"))
+            runtime.pg = pgserver.Cluster()
+            with runtime.pg.active(directory):
+                runtime.helper(directory,"pg-probe","pg-probe",pgserver.url("postgres"),directory/"pg.json")
+                report["postgres"] = load_json(directory/"pg.json")
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            failures["postgres"] = str(exc)
+            report["postgres"] = {"status":"FAIL","error":str(exc)}
     if "duckdb-sqlite" in selected:
         install_log = runtime.app/"sqlite-extension-install.log"
         if install_log.exists():
@@ -996,7 +1082,7 @@ def main(argv=None):
         else:
             print(f"{len(cases)} sequential experiment(s); configured warmup + measurement: {seconds}s ({seconds/60:.1f}min). Additional time: first-time load/import, validation, copies, JVM startup and query drain.",flush=True)
         if args.dry_run:
-            print(json.dumps([dict(configuration=c,repetition=rep, unsupported=unsupported(c)) for c,rep in cases],indent=2))
+            print(json.dumps([dict(trial_id=i,configuration=c,repetition=rep, unsupported=unsupported(c)) for i,(c,rep) in enumerate(cases,1)],indent=2))
             return 0
         data=args.data_dir.resolve()
         output=(args.output or data/"results").resolve()

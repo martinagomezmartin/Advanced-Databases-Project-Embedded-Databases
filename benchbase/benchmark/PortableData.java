@@ -105,6 +105,10 @@ public final class PortableData {
         check(foreignKeys.isEmpty(), "SQLite foreign_key_check: " + foreignKeys);
         result.put("quickCheck",integrity).put("foreignKeyCheck",foreignKeys);
         for(String setting:new String[]{"journal_mode","synchronous","busy_timeout","cache_size","page_size","read_uncommitted"})result.put(setting,rows(c,"PRAGMA "+setting));
+      }else if(engine.equals("postgres")){
+        result.put("settings",rows(c,"SELECT name,setting,unit FROM pg_settings WHERE name IN ('fsync','full_page_writes','synchronous_commit','wal_level','shared_buffers','work_mem','autovacuum','max_parallel_workers_per_gather','transaction_isolation','timezone') ORDER BY name"));
+        check(count(c,"SELECT count(*) FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes') AND setting='on'")==3,"Unsafe PostgreSQL durability");
+        result.put("database_bytes",count(c,"SELECT pg_database_size(current_database())"));
       }else result.put("settings",rows(c,"SELECT name,value FROM duckdb_settings() WHERE name IN ('threads','memory_limit','checkpoint_threshold','access_mode') ORDER BY name"));
       return result.put("status","PASS");
     }
@@ -210,6 +214,50 @@ public final class PortableData {
           .put("sqlite",inspect("sqlite",sqlite,scale,true,benchmark)).put("duckdb",inspect("duckdb",duck,scale,true,benchmark)));
     }
   }
+  static void postgres(String sqlite,String duck,String url,double scale,String file,String benchmark)throws Exception {
+    if(benchmark.equals("tpch")) new TPCHBenchmark(config("postgres",url,scale,"tpch")).createDatabase();
+    else {
+      new TPCCBenchmark(config("postgres",url,scale,"tpcc")).createDatabase();
+      if(benchmark.equals("ch")) new CHBenCHmark(config("postgres",url,scale,"chbenchmark")).createDatabase();
+    }
+    try(Connection source=DriverManager.getConnection(sqlite);
+        Connection schema=DriverManager.getConnection(duck);
+        Connection dest=DriverManager.getConnection(url)){
+      dest.setAutoCommit(false);
+      // PostgreSQL CHAR pads values. Preserve canonical text including significant spaces.
+      for(JSONArray change : charColumns(dest))
+        execute(dest,"ALTER TABLE "+change.getString(0)+" ALTER COLUMN "+change.getString(1)
+            +" TYPE varchar("+change.getInt(2)+")");
+      for(String table:tables(benchmark)){
+        try(Statement ss=schema.createStatement();ResultSet sr=ss.executeQuery("SELECT * FROM "+table+" LIMIT 0");
+            Statement s=source.createStatement();ResultSet rs=s.executeQuery("SELECT * FROM "+table)){
+          ResultSetMetaData m=sr.getMetaData();
+          String params=String.join(",",Collections.nCopies(m.getColumnCount(),"?"));
+          try(PreparedStatement insert=dest.prepareStatement("INSERT INTO "+table+" VALUES ("+params+")")){
+            int n=0;
+            while(rs.next()){
+              for(int i=1;i<=m.getColumnCount();i++)insert.setObject(i,value(rs,m,i));
+              insert.addBatch();
+              if(++n%1024==0)insert.executeBatch();
+              if(n%32768==0)dest.commit();
+            }
+            insert.executeBatch();
+            dest.commit();
+          }
+        }
+      }
+      String hash=digest(dest,schema,benchmark);
+      save(file,inspect("postgres",url,scale,true,benchmark).put("logicalSha256",hash));
+    }
+  }
+
+  static List<JSONArray> charColumns(Connection c)throws Exception {
+    List<JSONArray> result=new ArrayList<>();
+    for(Object row:rows(c,"SELECT table_name,column_name,character_maximum_length FROM information_schema.columns WHERE table_schema='public' AND data_type='character'"))
+      result.add((JSONArray)row);
+    return result;
+  }
+
   static void captureQueries(String engine,String url,String benchmark,double scale,int seed,Path output)throws Exception {
     String plugin=benchmark.equals("tpch")?"tpch":"chbenchmark";
     WorkloadConfiguration cfg=config(engine,url,scale,plugin);
@@ -309,6 +357,8 @@ public final class PortableData {
   public static void main(String[] args)throws Exception {
     Class.forName("org.sqlite.JDBC");Class.forName("org.duckdb.DuckDBDriver");
     switch(args[0]){
+      case "pg-probe"->{try(Connection c=DriverManager.getConnection(args[1])){check(count(c,"SELECT 1")==1,"JDBC probe failed");save(args[2],new JSONObject().put("status","PASS").put("version",c.getMetaData().getDatabaseProductVersion()));}}
+      case "postgres"->postgres(args[1],args[2],args[3]+"&reWriteBatchedInserts=true",Double.parseDouble(args[4]),args[5],args[6]);
       case "pair"->pair(args[1],args[2],Double.parseDouble(args[3]),args[4],args.length>5?args[5]:"ch");
       case "inspect"->save(args[4],inspect(args[1],args[2],Double.parseDouble(args[3]),args.length<6||Boolean.parseBoolean(args[5]),args.length>6?args[6]:"ch"));
       case "queries"->captureQueries(args[1],args[2],args[3],Double.parseDouble(args[4]),

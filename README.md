@@ -3,8 +3,7 @@
 ## Embedded database experiments
 
 The campaign runs through BenchBase in `benchbase/`. From the repository root,
-use the branch that contains `run.sh` (`integrate-benchbase-duckdb` until it is
-merged into `main`). Start Docker and make sure Docker Compose v2 and Python 3
+start Docker and make sure Docker Compose v2 and Python 3
 are available. The Docker images provide Java and Maven.
 
 ### Start a campaign
@@ -15,9 +14,32 @@ are available. The Docker images provide Java and Maven.
 ./run.sh standard  # Start a new campaign, equivalent to ./run.sh
 ```
 
-The standard campaign includes 495 trials and over 10 hours of warm-up and
+See the [integration tests and timing pilot](benchbase/POSTGRES_VALIDATION.md).
+
+The standard campaign includes 660 trials and 13 hours 45 minutes of warm-up and
 measurement, plus preparation, validation and analysis. Keep the computer awake
-while it runs. Use `./run.sh quick` for a short smoke test.
+while it runs. Use `./run.sh quick` for a short smoke test. The dry-run computes only scheduled phase time.
+
+Budget roughly 20–30 hours for a first run on a similar host.
+Allow at least 250 GiB of free local output space as a planning estimate, plus
+Docker image space. Monitor usage because trial databases, logs and retries
+accumulate. Choose a fresh output root for the four-engine protocol.
+
+```bash
+export OUTPUT_DIR="$PWD/benchmark-data/four-engine"
+mkdir -p "$OUTPUT_DIR"
+set -o pipefail
+./run.sh standard 2>&1 | tee -a "$OUTPUT_DIR/standard.log"
+# In a second terminal at the repository root
+tail -f benchmark-data/four-engine/standard.log
+```
+
+The PostgreSQL 16.10 server runs as a separate process over private TCP loopback
+inside the benchmark container. The server and client share the 2 CPU and 4 GiB
+limits. No external server or exposed port is required. The runner checks
+cgroup v2 limits, validates canonical data, and clones a fresh database before
+each PostgreSQL trial. See the [guide](benchbase/BENCHMARK_GUIDE.md) for
+measurement boundaries, optional Windows EMI setup and interpretation.
 
 ### Resume after shutting down or restarting
 
@@ -104,17 +126,18 @@ python scripts/check_environment.py
 ## Experiments
 
 The default `./run.sh standard` campaign compares native SQLite, native DuckDB,
-and DuckDB querying SQLite storage through its SQLite extension. Each row below
-runs on all three configurations with three repetitions per combination.
+and DuckDB querying SQLite through its SQLite extension. PostgreSQL (baseline)
+provides the client-server reference. Each configuration runs 165 trials with
+three repetitions per condition. Counts below cover all four configurations.
 
 | Benchmark | Mode | Data scale | OLTP clients | OLAP clients | Trials |
 | --- | --- | --- | --- | --- | ---: |
-| TPC-C | OLTP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 144 |
-| TPC-H | OLAP | SF 0.01, 0.1, 1 | — | 1 | 27 |
-| CH-benCHmark | OLTP only | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 144 |
-| CH-benCHmark | OLAP only | 1, 2, 4, 8 warehouses | — | 1 | 36 |
-| CH-benCHmark | Mixed OLTP/OLAP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | 1 | 144 |
-| **Total** | | | | | **495** |
+| TPC-C | OLTP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 192 |
+| TPC-H | OLAP | SF 0.01, 0.1, 1 | — | 1 | 36 |
+| CH-benCHmark | OLTP only | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | — | 192 |
+| CH-benCHmark | OLAP only | 1, 2, 4, 8 warehouses | — | 1 | 48 |
+| CH-benCHmark | Mixed OLTP/OLAP | 1, 2, 4, 8 warehouses | 1, 2, 4, 8 | 1 | 192 |
+| **Total** | | | | | **660** |
 
 Each trial uses 2 CPUs, 4 GiB RAM, seed 42, a 15-second warm-up, and a
 60-second measurement window. TPC-H also records a separate complete sweep of

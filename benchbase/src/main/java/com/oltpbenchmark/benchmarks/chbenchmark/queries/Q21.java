@@ -88,7 +88,7 @@ public class Q21 extends GenericQuery {
 
   @Override
   protected SQLStmt get_query() {
-    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB
+    return getDbType() == DatabaseType.POSTGRES || getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB
         ? embedded_query_stmt
         : query_stmt;
   }

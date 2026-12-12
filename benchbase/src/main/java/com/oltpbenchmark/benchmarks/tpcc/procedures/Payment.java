@@ -162,7 +162,7 @@ public class Payment extends TPCCProcedure {
     int districtID = TPCCUtil.randomNumber(terminalDistrictLowerID, terminalDistrictUpperID, gen);
 
     int paymentCents = TPCCUtil.randomNumber(100, 500000, gen);
-    double paymentAmount = embedded() ? paymentCents / 100.0 : (float) (paymentCents / 100.0);
+    double paymentAmount = usesExactPayment() ? paymentCents / 100.0 : (float) (paymentCents / 100.0);
 
     updateWarehouse(conn, w_id, paymentAmount);
 
@@ -467,7 +467,7 @@ public class Payment extends TPCCProcedure {
     }
   }
 
-  // Keep the customer balance arithmetic in the database on the embedded engines.
+  // Keep the customer balance arithmetic in the database on campaign engines.
   // The Customer object holds floats for the terminal display and loses cents at large balances.
   public final SQLStmt applyPaymentSQL = new SQLStmt(
       "UPDATE " + TPCCConstants.TABLENAME_CUSTOMER
@@ -478,13 +478,13 @@ public class Payment extends TPCCProcedure {
           + " SET C_BALANCE = C_BALANCE - ?, C_YTD_PAYMENT = C_YTD_PAYMENT + ?, C_PAYMENT_CNT = ?, C_DATA = ?"
           + " WHERE C_W_ID = ? AND C_D_ID = ? AND C_ID = ?");
 
-  private boolean embedded() {
-    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  private boolean usesExactPayment() {
+    return getDbType() == DatabaseType.POSTGRES || getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
   }
 
   private void bindBalance(PreparedStatement statement, Customer customer, double amount)
       throws SQLException {
-    if (embedded()) {
+    if (usesExactPayment()) {
       BigDecimal payment = BigDecimal.valueOf(amount);
       statement.setBigDecimal(1, payment);
       statement.setBigDecimal(2, payment);
@@ -499,7 +499,7 @@ public class Payment extends TPCCProcedure {
       Connection conn, int customerDistrictID, int customerWarehouseID, Customer c, double paymentAmount)
       throws SQLException {
     try (PreparedStatement payUpdateCustBalCdata =
-        this.getPreparedStatement(conn, embedded() ? applyPaymentCDataSQL : payUpdateCustBalCdataSQL)) {
+        this.getPreparedStatement(conn, usesExactPayment() ? applyPaymentCDataSQL : payUpdateCustBalCdataSQL)) {
       bindBalance(payUpdateCustBalCdata, c, paymentAmount);
       payUpdateCustBalCdata.setString(4, c.c_data);
       payUpdateCustBalCdata.setInt(5, customerWarehouseID);
@@ -525,7 +525,7 @@ public class Payment extends TPCCProcedure {
       throws SQLException {
 
     try (PreparedStatement payUpdateCustBal =
-        this.getPreparedStatement(conn, embedded() ? applyPaymentSQL : payUpdateCustBalSQL)) {
+        this.getPreparedStatement(conn, usesExactPayment() ? applyPaymentSQL : payUpdateCustBalSQL)) {
       bindBalance(payUpdateCustBal, c, paymentAmount);
       payUpdateCustBal.setInt(4, customerWarehouseID);
       payUpdateCustBal.setInt(5, customerDistrictID);

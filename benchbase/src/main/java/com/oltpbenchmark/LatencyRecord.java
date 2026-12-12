@@ -57,6 +57,12 @@ public class LatencyRecord implements Iterable<LatencyRecord.Sample> {
       int workerId,
       int phaseId,
       TransactionStatus status) {
+    addLatency(transType, startNanosecond, endNanosecond, workerId, phaseId, status, "");
+  }
+
+  public void addLatency(
+      int transType, long startNanosecond, long endNanosecond, int workerId, int phaseId,
+      TransactionStatus status, String failure) {
 
     if (nextIndex == ALLOC_SIZE) {
       allocateChunk();
@@ -69,7 +75,7 @@ public class LatencyRecord implements Iterable<LatencyRecord.Sample> {
 
     chunk[nextIndex] =
         new Sample(
-            transType, startOffsetNanosecond, latencyMicroseconds, workerId, phaseId, status);
+            transType, startOffsetNanosecond, latencyMicroseconds, workerId, phaseId, status, failure);
     ++nextIndex;
 
     lastNanosecond += startOffsetNanosecond;
@@ -98,6 +104,11 @@ public class LatencyRecord implements Iterable<LatencyRecord.Sample> {
     private final int workerId;
     private final int phaseId;
     private final TransactionStatus status;
+    private final String failure;
+
+    public String getFailure() {
+      return failure;
+    }
 
     public Sample(
         int transactionType,
@@ -121,6 +132,13 @@ public class LatencyRecord implements Iterable<LatencyRecord.Sample> {
         int workerId,
         int phaseId,
         TransactionStatus status) {
+      this(transactionType, startNanosecond, latencyMicrosecond, workerId, phaseId, status, "");
+    }
+
+    public Sample(
+        int transactionType, long startNanosecond, int latencyMicrosecond, int workerId, int phaseId,
+        TransactionStatus status, String failure) {
+      this.failure = failure;
       this.transactionType = transactionType;
       this.startNanosecond = startNanosecond;
       this.latencyMicrosecond = latencyMicrosecond;

@@ -42,7 +42,7 @@ public final class EmbeddedCHAudit {
     c.setDatabaseType(engine); c.setBenchmarkName(name); c.setUrl(url);
     c.setScaleFactor(1); c.setBatchSize(128); c.setLoaderThreads(1); c.setRandomSeed(42);
     c.setTerminals(1); c.setMaxRetries(3);
-    c.setIsolationMode(engine == DatabaseType.DUCKDB ? "TRANSACTION_REPEATABLE_READ" : "TRANSACTION_SERIALIZABLE");
+    c.setIsolationMode(engine != DatabaseType.SQLITE ? "TRANSACTION_REPEATABLE_READ" : "TRANSACTION_SERIALIZABLE");
     c.setTransTypes(new TransactionTypes(new ArrayList<>()));
     return c;
   }
@@ -360,7 +360,7 @@ public final class EmbeddedCHAudit {
   public static void main(String[] args)throws Exception {
     if(args.length<4)throw new IllegalArgumentException("mode engine jdbc-url output-directory [query-prefix]");
     String mode=args[0],url=args[2];engine=DatabaseType.get(args[1]);out=Path.of(args[3]);Files.createDirectories(out);
-    Class.forName(engine==DatabaseType.DUCKDB?"org.duckdb.DuckDBDriver":"org.sqlite.JDBC");
+    Class.forName(engine==DatabaseType.POSTGRES?"org.postgresql.Driver":engine==DatabaseType.DUCKDB?"org.duckdb.DuckDBDriver":"org.sqlite.JDBC");
     if(mode.equals("post")){post(url);return;}
     switch(mode){case "validate"->validate(url);case "invariants"->invariants(url);case "labels"->labels(url);case "fingerprint"->{try(Connection c=DriverManager.getConnection(url)){save(args.length>4?args[4]:"tpc-fingerprint.json",new JSONObject().put("sha256",digest(c,true)));}}case "queries"->queries(url,args.length>4?args[4]:"native");case "fixture"->fixture(url,false);case "fixture-case"->fixture(url,true);case "fixture-boundary"->boundary(url);case "fixture-lower"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE item SET i_data=lower(i_data)");}}case "fixture-zero"->{fixture(url,false);try(Connection c=DriverManager.getConnection(url);Statement s=c.createStatement()){s.executeUpdate("UPDATE order_line SET ol_amount=0");}}case "export"->{JSONObject tables=new JSONObject();try(Connection c=DriverManager.getConnection(url)){for(int i=0;i<TABLES.length;i++)tables.put(TABLES[i],rows(c,"SELECT * FROM "+TABLES[i]+" ORDER BY "+(KEYS[i].isEmpty()?"h_c_w_id,h_c_d_id,h_c_id":KEYS[i])));}save("fixture-input.json",tables);}case "transactions"->transactions(url,args.length>4&&args[4].equals("tpcc"));case "workers"->workers(url);case "q15"->q15Contention(url);default->throw new IllegalArgumentException(mode);}
   }

@@ -75,7 +75,7 @@ public class Q15 extends GenericQuery {
 
   @Override
   public void run(Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException {
-    if (embedded()) {
+    if (usesStatementCte()) {
       super.run(conn, rand, scaleFactor);
       return;
     }
@@ -100,14 +100,14 @@ public class Q15 extends GenericQuery {
     }
   }
 
-  private boolean embedded() {
-    return getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
+  private boolean usesStatementCte() {
+    return getDbType() == DatabaseType.POSTGRES || getDbType() == DatabaseType.SQLITE || getDbType() == DatabaseType.DUCKDB;
   }
 
   @Override
   protected PreparedStatement getStatement(
       Connection conn, RandomGenerator rand, double scaleFactor) throws SQLException {
-    if (!embedded()) {
+    if (!usesStatementCte()) {
       return this.getPreparedStatement(conn, query_stmt);
     }
     int year = rand.number(1993, 1997);
