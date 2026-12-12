@@ -49,9 +49,22 @@ for option in "$BUILD_IMAGES" "$BUILD_ON_RESUME" "$GENERATE_PLOTS"; do
 done
 if [[ "$OUTPUT_DIR" != /* ]]; then OUTPUT_DIR="$repo/$OUTPUT_DIR"; fi
 
+stop_emi() {
+  if [[ -n ${emi_stdin:-} ]]; then
+    exec {emi_stdin}>&-
+    wait "$emi_pid" || true
+    unset emi_stdin
+  fi
+}
+
+cleanup() {
+  stop_emi
+  if [[ -n ${settings:-} ]]; then rm -f -- "$settings"; fi
+}
+trap cleanup EXIT
+
 if [[ "$command" != resume && "$command" != analysis ]]; then
   settings=$(mktemp)
-  trap 'rm -f -- "$settings"' EXIT
   python3 - "$command" "${ENGINES[*]}" "${BENCHMARKS[*]}" "${CH_MODES[*]}" \
     "${TPCC_SCALES[*]}" "${TPCH_SCALES[*]}" "${CH_SCALES[*]}" \
     "${OLTP_CLIENTS[*]}" "$QUICK_OLTP_CLIENTS" "$OLAP_CLIENTS" "$OLTP_RATE" "$OLAP_RATE" \
@@ -154,10 +167,53 @@ else
   args+=(--suite "$command" --suite-file /app/campaign-suite.json)
   if [[ "$command" == check ]]; then args+=(--verify-only); fi
 fi
+if [[ -n ${BENCHMARK_EMI_PYTHON:-} && "$command" != check ]]; then
+  mkdir -p "$OUTPUT_DIR/energy"
+  emi_file=$(mktemp "$OUTPUT_DIR/energy/emi.XXXXXXXX")
+  emi_script=$(wslpath -w "$repo/benchbase/benchmark/emi_host.py")
+  coproc EMI { "$BENCHMARK_EMI_PYTHON" "$emi_script" stream > "$emi_file" 2> "$emi_file.stderr"; }
+  emi_pid=$EMI_PID
+  emi_stdin=${EMI[1]}
+  for ((attempt=0; attempt<100; attempt++)); do
+    if [[ $(wc -l < "$emi_file") -ge 2 ]]; then break; fi
+    if ! kill -0 "$emi_pid" 2>/dev/null; then break; fi
+    sleep .1
+  done
+  if [[ $(wc -l < "$emi_file") -lt 2 ]] || ! kill -0 "$emi_pid" 2>/dev/null; then
+    cat "$emi_file.stderr" >&2
+    echo "Windows EMI did not provide two advancing package samples." >&2
+    exit 2
+  fi
+  clock_before=$(date +%s%N)
+  printf S >&"$emi_stdin"
+  windows_utc=
+  for ((attempt=0; attempt<50; attempt++)); do
+    windows_utc=$(awk '/^CLOCK_SYNC / { print $2; exit }' "$emi_file.stderr" | tr -d '\r')
+    if [[ -n "$windows_utc" ]]; then break; fi
+    sleep .02
+  done
+  clock_after=$(date +%s%N)
+  if [[ ! "$windows_utc" =~ ^[0-9]{19}$ ]]; then
+    echo "Windows EMI collector did not acknowledge the clock check." >&2
+    exit 2
+  fi
+  export BENCHMARK_EMI_CLOCK_OFFSET_NS BENCHMARK_EMI_CLOCK_BOUND_NS
+  BENCHMARK_EMI_CLOCK_OFFSET_NS=$(( (clock_before + clock_after) / 2 - windows_utc ))
+  BENCHMARK_EMI_CLOCK_BOUND_NS=$(( (clock_after - clock_before + 1) / 2 ))
+  printf 'CLOCK_ALIGNMENT offset_ns=%s bound_ns=%s\n' \
+    "$BENCHMARK_EMI_CLOCK_OFFSET_NS" "$BENCHMARK_EMI_CLOCK_BOUND_NS" >> "$emi_file.stderr"
+  if (( BENCHMARK_EMI_CLOCK_BOUND_NS < 0 || BENCHMARK_EMI_CLOCK_BOUND_NS > 250000000 )); then
+    echo "The Windows/WSL clock exchange exceeded 500 ms." >&2
+    exit 2
+  fi
+  export BENCHMARK_EMI_SAMPLES="/benchmark-data/energy/${emi_file##*/}"
+  runner+=(-e BENCHMARK_EMI_SAMPLES -e BENCHMARK_EMI_CLOCK_OFFSET_NS -e BENCHMARK_EMI_CLOCK_BOUND_NS -e BENCHMARK_GRID_GCO2E_KWH -e BENCHMARK_GRID_SOURCE)
+fi
 latest="$OUTPUT_DIR/campaigns/latest.json"
 previous=$(cat "$latest" 2>/dev/null || true)
 status=0
 "${runner[@]}" benchmark "${args[@]}" || status=$?
+stop_emi
 if [[ "$command" != check && "$status" != 130 && "$GENERATE_PLOTS" == 1 && -f "$latest" ]] &&
    [[ "$command" == resume || $(cat "$latest") != "$previous" ]]; then
   plot_status=0

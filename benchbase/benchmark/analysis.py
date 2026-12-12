@@ -99,6 +99,16 @@ def main(argv=None):
     bars(valid,"sampled_rss_mean_bytes","Sampled Java resident memory, whole process","bytes","memory-mean")
     bars(valid,"sampled_rss_peak_bytes","Sampled Java peak resident memory, whole process","bytes","memory-peak")
     bars(valid,"database_bytes","Database size after normal process exit","bytes","database-size")
+    for field, title, unit, filename in (
+        ("energy_j", "CPU package energy in measurement window", "J", "package-energy"),
+        ("average_package_power_w", "Average CPU package power in measurement window", "W", "package-power"),
+        ("energy_j_per_successful_transaction", "CPU package energy per successful transaction", "J/transaction", "energy-per-transaction"),
+        ("energy_j_per_successful_query", "CPU package energy per successful query", "J/query", "energy-per-query"),
+        ("estimated_gco2e", "Estimated CPU package operational emissions", "gCO₂e", "package-estimated-emissions"),
+        ("sweep_energy_j", "CPU package energy for the full TPC-H sweep process", "J", "tpch-sweep-energy"),
+    ):
+        if any(number(row, field) is not None for row in valid):
+            bars(valid, field, title, unit, filename)
     query_rows=[r for r in read(args.input/"queries.csv") if r["experiment_id"] in allowed and r["workload"] in ("olap","mixed")]
     # One plot per exact condition; engines share the condition key, sizes don't.
     conditions=sorted({(r["configuration_key"],r["environment_key"]) for r in query_rows})

@@ -23,6 +23,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import energy
+
 HERE = Path(__file__).resolve().parent
 DEFAULTS = dict(engine="duckdb", benchmark="ch", workload="mixed", scale=1, duration=60, warmup=10,
                 repetitions=1, oltp_clients=1, olap_clients=1, rate="unlimited", tpch_complete=False, seed=42,
@@ -37,7 +39,7 @@ STABLE_ENVIRONMENT = (
     "cgroup_cpu_max", "cgroup_memory_max", "cgroup_v1_cpu_quota", "cgroup_v1_memory_limit",
     "requested_cpus", "requested_memory", "java_version", "python_version", "jar_sha256",
     "dependencies", "container", "source_manifest_sha256", "helpers", "extensions",
-    "storage_environment",
+    "storage_environment", "energy_settings",
 )
 
 def write_json(path, data):
@@ -299,9 +301,20 @@ def invoke(command, directory, label, cwd, timeout=3600, sample=False, database=
     started = time.monotonic()
     samples = []
     timed_out = False
+    interrupted = False
+    energy_config = energy.settings() if label == "execute" else None
+    sample_offset = 0
+    if energy_config:
+        try:
+            sample_offset = max(0, Path(energy_config["sample_path"]).stat().st_size - 2048)
+        except OSError:
+            pass
     with (logs/(label+".stdout.log")).open("w", encoding="utf-8") as out, (logs/(label+".stderr.log")).open("w", encoding="utf-8") as err:
-        process = subprocess.Popen(command, cwd=cwd, stdout=out, stderr=err,
-                                   env=dict(os.environ, BENCHMARK_SPILL_DIR=str(directory.resolve())))
+        child_env = dict(os.environ, BENCHMARK_SPILL_DIR=str(directory.resolve()))
+        if energy_config:
+            child_env["BENCHMARK_ENERGY_TRACE"] = "1"
+        process_start_ns = time.time_ns()
+        process = subprocess.Popen(command, cwd=cwd, stdout=out, stderr=err, env=child_env)
         try:
             previous = (0., 0.)
             while process.poll() is None:
@@ -321,13 +334,26 @@ def invoke(command, directory, label, cwd, timeout=3600, sample=False, database=
                     samples.append(row)
                 time.sleep(.5)
             code = process.wait()
+        except KeyboardInterrupt:
+            process.kill()
+            code = process.wait()
+            interrupted = True
         except BaseException:
             process.kill()
             process.wait()
             raise
-    result = dict(exit_code=code, timed_out=timed_out, wall_seconds=time.monotonic()-started,
+        process_end_ns = time.time_ns()
+    result = dict(exit_code=code, timed_out=timed_out, interrupted=interrupted, wall_seconds=time.monotonic()-started,
                   command=command, resource_samples=samples)
     write_json(logs/(label+".process.json"), result)
+    if energy_config:
+        record = energy.summarize(energy_config, sample_offset, logs/(label+".stdout.log"),
+                                  process_start_ns, process_end_ns, directory.name == "tpch-sweep")
+        record.update(trial_id=directory.parent.name if directory.name == "tpch-sweep" else directory.name,
+                      process_status="interrupted" if interrupted else "timeout" if timed_out else "failed" if code else "completed")
+        write_json(directory/"energy.json", record)
+    if interrupted:
+        raise KeyboardInterrupt
     if code != 0 or timed_out:
         raise StageFailure(label, code, timed_out, logs)
     return result
@@ -350,7 +376,10 @@ def environment(app, java):
     cpu_model=sorted({line.strip() for line in (cpuinfo or "").splitlines()
                       if line.split(':',1)[0].strip().lower() in ('model name','vendor_id','cpu implementer','cpu architecture','hardware')})
     memory_total=re.search(r'^MemTotal:\s+(\d+)\s+kB',memoryinfo or '',re.MULTILINE)
-    return dict(platform=platform.platform(), machine=platform.machine(), logical_cpus=os.cpu_count(),
+    energy_settings = energy.settings()
+    if energy_settings:
+        energy_settings.pop("sample_path")
+    return dict(energy_settings=energy_settings, platform=platform.platform(), machine=platform.machine(), logical_cpus=os.cpu_count(),
                 processor=platform.processor(),cpu_model=cpu_model,physical_memory_bytes=int(memory_total.group(1))*1024 if memory_total else None,
                 cpuinfo=cpuinfo, memoryinfo=memoryinfo,
                 cgroup_cpu_max=content("/sys/fs/cgroup/cpu.max"), cgroup_memory_max=content("/sys/fs/cgroup/memory.max"),
@@ -560,6 +589,19 @@ def consolidate(output):
             row.update({"full_run_"+k:v for k,v in summary["full_run"].items()})
             for op in summary["operations"]:
                 (transactions if op["kind"]=="oltp" else queries).append(dict(common,**op))
+        if (folder/"energy.json").exists():
+            row.update(energy.csv_fields(load_json(folder/"energy.json"), "measurement"))
+            joules = row.get("energy_j")
+            workload = common["workload"]
+            if joules is not None and workload != "mixed":
+                kind, unit = ("oltp", "transaction") if workload == "oltp" else ("olap", "query")
+                successes = row.get(kind+"_successful_operations", 0)
+                if successes:
+                    row[f"energy_j_per_successful_{unit}"] = joules/successes
+        elif meta.get("environment", {}).get("energy_settings"):
+            row.update(meta["environment"]["energy_settings"], energy_status="not_executed")
+        if (folder/"tpch-sweep/energy.json").exists():
+            row.update(energy.csv_fields(load_json(folder/"tpch-sweep/energy.json"), "sweep", "sweep_"))
         experiments.append(row)
         if (folder/"metrics.csv").exists():
             with (folder/"metrics.csv").open(encoding="utf-8") as f:

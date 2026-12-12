@@ -169,6 +169,11 @@ public class ThreadBench implements Thread.UncaughtExceptionHandler {
       this.monitor.start();
     }
 
+    boolean energyTrace = "1".equals(System.getenv("BENCHMARK_ENERGY_TRACE"));
+    if (energyTrace) {
+      LOG.info("ENERGY_PHASE warmup {}", java.time.Instant.now());
+    }
+
     // Allow workers to start work.
     testState.blockForStart();
 
@@ -242,6 +247,9 @@ public class ThreadBench implements Thread.UncaughtExceptionHandler {
                 lastEntry = true;
                 testState.startCoolDown();
                 measureEnd = now;
+                if (energyTrace) {
+                  LOG.info("ENERGY_PHASE drain {}", java.time.Instant.now());
+                }
                 LOG.info(
                     "{} :: Waiting for all terminals to finish ..", StringUtil.bold("TERMINATE"));
               } else if (phase != null) {
@@ -292,6 +300,9 @@ public class ThreadBench implements Thread.UncaughtExceptionHandler {
           interruptWorkers();
         }
         start = now;
+        if (energyTrace) {
+          LOG.info("ENERGY_PHASE measurement {}", java.time.Instant.now());
+        }
         LOG.info("{} :: Warmup complete, starting measurements.", StringUtil.bold("MEASURE"));
         // measureEnd = measureStart + measureSeconds * 1000000000L;
 

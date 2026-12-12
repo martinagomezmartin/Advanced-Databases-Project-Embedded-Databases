@@ -445,3 +445,60 @@ Before final experiments on another machine, build/probe, run quick, inspect all
 statuses/coverage and generated plots, then select and record a fixed standard
 definition/resource budget. This repository does not automatically launch the
 standard suite during build or verification.
+
+## Optional Windows CPU package energy
+
+Install the pinned CodeCarbon release in a Windows Python environment from
+PowerShell.
+
+```powershell
+py -3.12 -m venv "$env:USERPROFILE\benchmark-emi"
+$emiPython = "$env:USERPROFILE\benchmark-emi\Scripts\python.exe"
+& $emiPython -m pip install codecarbon==3.3.3
+```
+
+From the repository root in WSL, set the path to the Windows interpreter and
+run the probe before starting a campaign.
+
+```bash
+export BENCHMARK_EMI_PYTHON=/mnt/c/Users/YOUR_USER/benchmark-emi/Scripts/python.exe
+"$BENCHMARK_EMI_PYTHON" "$(wslpath -w "$PWD/benchbase/benchmark/emi_host.py")" probe
+./run.sh quick
+# Use ./run.sh standard for a new full campaign or ./run.sh resume to resume it.
+```
+
+The probe reports idle and loaded power and the smallest positive increment
+observed at 20 ms polling. That increment is an upper bound on the counter's
+quantization, since energy accumulates between reads.
+
+Set `BENCHMARK_GRID_GCO2E_KWH` and `BENCHMARK_GRID_SOURCE` to include estimated
+operational emissions. Use a grid electricity factor in gCO₂e/kWh for the
+location and period of the campaign, and record its publisher, region and
+period in the source field. Package energy in kWh is multiplied by this
+factor. With the factor unset, estimated emissions cells are blank. Use the
+same energy settings and output directory for resume.
+
+One Windows process samples the CPU package's cumulative EMI counter at
+approximately 1 Hz. Session logs are under `benchmark-data/energy/`. Each
+attempt stores an `energy.json` with its trial ID, UTC phase boundaries,
+interpolated energy, power, and status. Startup, warm-up, measurement and drain
+(including export and exit observation) have distinct windows. TPC-H sweep
+energy covers its separate JVM invocation including cold and hot queries.
+Review the raw session samples using the recorded file and byte offset.
+
+`experiments.csv` uses measurement-window energy for joules per successful
+transaction or query. Mixed trials retain package energy with both completion
+counts. Zero completions leave the applicable ratio blank. Sweep energy has
+its own columns and chart. The collector requires an advancing package
+counter at startup. Gaps, missing boundaries and counter resets leave the
+affected metrics blank.
+
+The reported timing uncertainty is the sum of the energy increments that
+bracket both window boundaries. It bounds interpolation error on an aligned
+clock, and excludes Windows/WSL clock offset and hardware measurement error.
+The launch handshake estimates the Windows/WSL clock offset and records half
+the round-trip time as the initial alignment bound.
+Short windows have proportionally
+larger uncertainty. Package energy includes background package activity and
+excludes other system power rails, battery charging and power supply losses.
+Keep the same power profile and comparable background activity across trials.
